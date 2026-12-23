@@ -60,6 +60,19 @@
 - `freesew_import_report.json`
 - `test_freesew_roundtrip.json`
 
+## 脚本 4：`run_auto_sew_in_clo.py`（Phase 2 一键拖入运行入口）
+
+**日常提效用法**：
+1. 在 CLO Standalone 中打开任意待缝合服装场景（人台需已加载）。
+2. 直接将 `H:\CLO_AutoSewing_Lab\clo_bridge\run_auto_sew_in_clo.py` 拖入 CLO 窗口（或通过 `Edit > Python Script` 运行）。
+3. 脚本会自动：
+   - 将当前场景备份导出至 `H:\CLO_AutoSewing_Lab\clo_runs\run_<时间戳>\scene_backup.json`；
+   - 子进程调用外部 Python 3.12+ `core_engine.pipeline` 计算缝合点区间、3D 安排点、缝合对与置信度分级；
+   - 无损导回 `*_autosew_pattern.json`（失败时自动用 `scene_backup.json` 回滚）并执行 `Simulate(50)`；
+   - 弹窗显示版片数、缝合组数、缝线置信度 `H/M/L` 与 `*_diagnostic.png` 预览图路径。
+
+可选环境变量：`CLO_AUTOSEW_CATEGORY`（默认 `auto`）、`CLO_AUTOSEW_SIMULATE_STEPS`（默认 `50`）、`CLO_AUTOSEW_VLM_PROVIDER`（`rules`/`mock`/`openai`/`gemini`，默认 `rules`）、`CLO_AUTOSEW_OUTPUT_DIR`、`CLO_AUTOSEW_INPUT_PATH`。
+
 ## 常见问题排查
 
 - **找不到 `Edit > Python Script` 菜单**：请检查菜单 `Script` / `Edit` / `File > Script`，或将 `.py` 文件直接拖入 CLO 2D/3D 视口；若 CLO 弹出授权/API Key 提示，说明当前 OnlineAuth 账号受限于脚本权限（Gate 0 拦截），请截图提示文字反馈。

@@ -16,11 +16,20 @@ from .arrangement_mapper import (
 )
 from .classifier import GeometryRuleClassifier
 from .seam_matcher import SeamMatcher
+from .visualizer import (
+    compute_confidence_triage,
+    render_assembly_diagnostic,
+)
 from .vlm_interface import (
     MockVLMClassifier,
     PanelClassification,
     PanelClassifierBackend,
     render_pattern_sheet,
+)
+from .vlm_providers import (
+    GeminiVLMClassifier,
+    OpenAICompatibleVLMClassifier,
+    create_vlm_classifier,
 )
 
 
@@ -79,13 +88,18 @@ def apply_semantics_and_matching(
 __all__ = [
     "ArrangementMapper",
     "AvatarPointInfo",
+    "GeminiVLMClassifier",
     "GeometryRuleClassifier",
     "MockVLMClassifier",
+    "OpenAICompatibleVLMClassifier",
     "PanelClassification",
     "PanelClassifierBackend",
     "SeamMatcher",
     "apply_semantics_and_matching",
+    "compute_confidence_triage",
+    "create_vlm_classifier",
     "load_avatar_arrangement_points",
     "load_role_priors",
+    "render_assembly_diagnostic",
     "render_pattern_sheet",
 ]

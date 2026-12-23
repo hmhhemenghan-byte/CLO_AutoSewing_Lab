@@ -61,9 +61,24 @@ uv sync --python 3.12
 # 运行单元测试
 uv run pytest -v
 
+# 单件自动缝合（支持 .json / .dxf / .svg / .pdf / .ai，自动生成诊断叠加图 *_diagnostic.png）
+uv run python -m core_engine.pipeline --input <版片文件> --output-dir <输出目录> --category auto --vlm-provider rules
+
+# 批量处理整个文件夹（自动隔离单文件错误并生成 batch_summary.json / batch_summary.md）
+uv run python -m core_engine.batch --input-dir <输入目录> --output-dir <输出目录> --category auto --vlm-provider rules
+
 # 编译检查全部脚本（含 CLO 桥接脚本）
-uv run python -m py_compile clo_bridge/phase0_probe_scene.py clo_bridge/phase0_test_auto_sew_and_arrange.py clo_bridge/phase0_test_import_json_freesew.py core_engine/ir/models.py
+uv run python -m py_compile clo_bridge/phase0_probe_scene.py clo_bridge/phase0_test_auto_sew_and_arrange.py clo_bridge/phase0_test_import_json_freesew.py clo_bridge/auto_sew_bridge.py clo_bridge/run_auto_sew_in_clo.py core_engine/ir/models.py
 ```
+
+## VLM 语义分类配置（可选）
+
+默认离线运行（`--vlm-provider rules`），无需 API Key。如需启用在线多模态模型消歧（前后片/左右袖/领片等），通过环境变量配置（切勿写入代码或 Git）：
+
+- **OpenAI 兼容接口**：`CLO_VLM_API_KEY`（或 `OPENAI_API_KEY`）、`CLO_VLM_BASE_URL`（可选，默认 `https://api.openai.com/v1`）、`CLO_VLM_MODEL`（可选，默认 `gpt-4o-mini`），运行时加 `--vlm-provider openai`。
+- **Gemini 接口**：`GEMINI_API_KEY`（或 `CLO_VLM_API_KEY`）、`CLO_VLM_MODEL`（可选，默认 `gemini-2.5-flash`），运行时加 `--vlm-provider gemini`（密钥仅通过 `x-goog-api-key` 请求头传递）。
+
+> **CLO 3D 一键运行**：打开服装场景后，直接把 `clo_bridge/run_auto_sew_in_clo.py` 拖入 CLO 窗口即可自动完成导出、核心引擎计算、无损导回与模拟，并在 `clo_runs/run_<timestamp>/` 下保存备份、报告与 `*_diagnostic.png` 预览图。
 
 ## 快速开始：运行 Phase 0 运行态验证（必做）
 

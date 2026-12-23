@@ -14,6 +14,7 @@ from typing import Any, List, Mapping, Optional, Union
 from .base import IngestResult, PatternIngestor
 from .clo_pattern_json import CLOPatternJSONIngestor
 from .dxf_aama import AamaDxfIngestor
+from .pdf_ai_backend import PdfAiVectorBackend
 from .vector_pdf_ai import (
     SvgPathBackend,
     VectorPathPrimitive,
@@ -30,10 +31,18 @@ def ingest_pattern(
     vector_backend: Optional[VectorPatternBackend] = None,
 ) -> IngestResult:
     """Auto-detect format and ingest a 2D pattern source into `(GarmentAssembly, AssemblyContext)`."""
+    resolved_vec_backend = vector_backend
+    if (
+        resolved_vec_backend is None
+        and not isinstance(source, Mapping)
+        and Path(source).suffix.lower() in (".pdf", ".ai")
+    ):
+        resolved_vec_backend = PdfAiVectorBackend()
+
     ingestors: List[PatternIngestor] = [
         CLOPatternJSONIngestor(),
         AamaDxfIngestor(),
-        VectorPatternIngestor(backend=vector_backend),
+        VectorPatternIngestor(backend=resolved_vec_backend),
     ]
     for ing in ingestors:
         if ing.can_handle(source):
@@ -46,6 +55,7 @@ __all__ = [
     "CLOPatternJSONIngestor",
     "IngestResult",
     "PatternIngestor",
+    "PdfAiVectorBackend",
     "SvgPathBackend",
     "VectorPathPrimitive",
     "VectorPatternBackend",

@@ -3,14 +3,14 @@ End-to-end auto-sewing pipeline & CLI entrypoint.
 
 Usage:
     python -m core_engine.pipeline --input <path> --output-dir <dir> \
-        [--category auto|top|bottom|dress|outerwear] [--mock-vlm]
+        [--category auto|top|bottom|dress|outerwear] \
+        [--vlm-provider rules|mock|openai|gemini] [--mock-vlm] [--no-diagnostic]
 """
 
 import argparse
 from dataclasses import dataclass
 import json
 from pathlib import Path
-import sys
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 from core_engine.adapters import CLO3DAdapter
@@ -21,6 +21,9 @@ from core_engine.semantics import (
     MockVLMClassifier,
     PanelClassifierBackend,
     apply_semantics_and_matching,
+    compute_confidence_triage,
+    create_vlm_classifier,
+    render_assembly_diagnostic,
 )
 
 
@@ -36,6 +39,7 @@ class PipelineOutput:
     pattern_json_path: Optional[Path] = None
     assembly_json_path: Optional[Path] = None
     report_path: Optional[Path] = None
+    diagnostic_png_path: Optional[Path] = None
 
 
 def _normalize_category(category: str) -> str:
@@ -51,7 +55,9 @@ def run_auto_sewing_pipeline(
     output_dir: Optional[Union[str, Path]] = None,
     garment_category: str = "other",
     classifier_backend: Optional[PanelClassifierBackend] = None,
+    vlm_provider: Optional[str] = None,
     arrangement_list_path: Optional[Union[str, Path]] = None,
+    render_diagnostic: bool = True,
 ) -> PipelineOutput:
     """
     Execute the complete 2D -> IR -> Geometry -> Semantics -> CLO PatternJSON pipeline.
@@ -59,6 +65,10 @@ def run_auto_sewing_pipeline(
     src_path = Path(input_path)
     if not src_path.exists():
         raise FileNotFoundError(f"Input pattern file not found: {src_path}")
+
+    resolved_backend = classifier_backend
+    if resolved_backend is None and vlm_provider:
+        resolved_backend = create_vlm_classifier(vlm_provider)
 
     norm_cat = _normalize_category(garment_category)
     ingest_res = ingest_pattern(src_path, garment_category=norm_cat)
@@ -68,9 +78,11 @@ def run_auto_sewing_pipeline(
     sem_res = apply_semantics_and_matching(
         assembly,
         context,
-        classifier_backend=classifier_backend,
+        classifier_backend=resolved_backend,
         arrangement_list_path=arrangement_list_path,
     )
+
+    triage = compute_confidence_triage(assembly, context)
 
     adapter = CLO3DAdapter()
     clo_json, assembly_dict = adapter.emit(assembly, context)
@@ -79,6 +91,7 @@ def run_auto_sewing_pipeline(
     pattern_json_path: Optional[Path] = None
     assembly_json_path: Optional[Path] = None
     report_path: Optional[Path] = None
+    diagnostic_png_path: Optional[Path] = None
 
     if output_dir is not None:
         out_dir = Path(output_dir)
@@ -94,6 +107,14 @@ def run_auto_sewing_pipeline(
             assembly_json_path=assembly_json_path,
         )
 
+        if render_diagnostic:
+            diagnostic_png_path = out_dir / f"{stem}_diagnostic.png"
+            render_assembly_diagnostic(
+                assembly,
+                context,
+                output_path=diagnostic_png_path,
+            )
+
     arranged_count = sum(1 for p in assembly.panels if p.arrangement is not None)
     panel_summaries: List[Dict[str, Any]] = [
         {
@@ -102,6 +123,7 @@ def run_auto_sewing_pipeline(
             "semantic_role": p.semantic_role,
             "side": p.side,
             "arrangement_point": p.arrangement.target_point_name if p.arrangement else None,
+            "arrangement_confidence": p.arrangement.confidence if p.arrangement else 0.0,
             "superimpose_side": context.panel_superimpose.get(p.panel_id, "None"),
         }
         for p in assembly.panels
@@ -117,11 +139,13 @@ def run_auto_sewing_pipeline(
         "seam_interval_count": len(context.seam_intervals),
         "seam_group_count": len(clo_json.get("SeamLinePairGroupList") or []),
         "arrangement_count": arranged_count,
+        "confidence_triage": triage,
         "panel_summaries": panel_summaries,
         "warnings": list(context.source_metadata.get("warnings") or []),
         "pattern_json_path": str(pattern_json_path) if pattern_json_path is not None else None,
         "assembly_json_path": str(assembly_json_path) if assembly_json_path is not None else None,
         "report_path": str(report_path) if report_path is not None else None,
+        "diagnostic_png_path": str(diagnostic_png_path) if diagnostic_png_path is not None else None,
         "classification_count": len(sem_res.get("classifications") or {}),
     }
 
@@ -140,6 +164,7 @@ def run_auto_sewing_pipeline(
         pattern_json_path=pattern_json_path,
         assembly_json_path=assembly_json_path,
         report_path=report_path,
+        diagnostic_png_path=diagnostic_png_path,
     )
 
 
@@ -151,12 +176,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--input",
         required=True,
-        help="Path to input 2D pattern file (.json, .dxf, or .svg).",
+        help="Path to input 2D pattern file (.json, .dxf, .svg, .pdf, or .ai).",
     )
     parser.add_argument(
         "--output-dir",
         default=None,
-        help="Output directory for *_autosew_pattern.json, *_garment_assembly.json, and *_report.json.",
+        help="Output directory for *_autosew_pattern.json, *_garment_assembly.json, *_report.json, and *_diagnostic.png.",
     )
     parser.add_argument(
         "--category",
@@ -165,9 +190,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Garment category hint (default: auto).",
     )
     parser.add_argument(
+        "--vlm-provider",
+        default=None,
+        choices=("rules", "mock", "openai", "gemini"),
+        help="Panel semantic classifier backend (default: rules).",
+    )
+    parser.add_argument(
         "--mock-vlm",
         action="store_true",
-        help="Use offline MockVLMClassifier backed by GeometryRuleClassifier.",
+        help="Use offline MockVLMClassifier backed by GeometryRuleClassifier (overrides default if --vlm-provider unset).",
+    )
+    parser.add_argument(
+        "--no-diagnostic",
+        action="store_true",
+        help="Disable rendering of *_diagnostic.png overlay sheet.",
     )
     parser.add_argument(
         "--arrangement-list",
@@ -184,7 +220,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     input_path = Path(args.input)
     out_dir = Path(args.output_dir) if args.output_dir else input_path.parent
     backend: Optional[PanelClassifierBackend] = None
-    if args.mock_vlm:
+    vlm_provider: Optional[str] = args.vlm_provider
+    if vlm_provider is None and args.mock_vlm:
         backend = MockVLMClassifier(fallback_backend=GeometryRuleClassifier())
 
     result = run_auto_sewing_pipeline(
@@ -192,7 +229,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         output_dir=out_dir,
         garment_category=args.category,
         classifier_backend=backend,
+        vlm_provider=vlm_provider,
         arrangement_list_path=args.arrangement_list,
+        render_diagnostic=not args.no_diagnostic,
     )
     print(
         json.dumps(
@@ -201,8 +240,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "pattern_json_path": str(result.pattern_json_path),
                 "assembly_json_path": str(result.assembly_json_path),
                 "report_path": str(result.report_path),
+                "diagnostic_png_path": str(result.diagnostic_png_path) if result.diagnostic_png_path else None,
                 "panel_count": result.report["panel_count"],
                 "seam_group_count": result.report["seam_group_count"],
+                "confidence_triage": result.report["confidence_triage"],
             },
             ensure_ascii=False,
         )

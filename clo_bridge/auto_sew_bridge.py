@@ -229,9 +229,10 @@ def run_core_engine_subprocess(
     repo_root=None,
     category="other",
     mock_vlm=False,
+    vlm_provider=None,
     timeout_sec=120,
 ):
-    # type: (str, str, Optional[str], str, bool, int) -> str
+    # type: (str, str, Optional[str], str, bool, Optional[str], int) -> str
     """
     Invoke `python -m core_engine.pipeline` in external Python 3.12+ without `shell=True`.
     Parses `<stem>_report.json` and returns the generated PatternJSON path.
@@ -254,7 +255,9 @@ def run_core_engine_subprocess(
         "--category",
         str(category),
     ]
-    if mock_vlm:
+    if vlm_provider:
+        cmd.extend(["--vlm-provider", str(vlm_provider)])
+    elif mock_vlm:
         cmd.append("--mock-vlm")
 
     proc = subprocess.run(
@@ -295,6 +298,26 @@ def run_core_engine_subprocess(
     return pattern_json_path
 
 
+def _load_report_extras(engine_input, work_dir):
+    # type: (str, str) -> Dict[str, Any]
+    stem = os.path.splitext(os.path.basename(engine_input))[0]
+    report_path = os.path.join(work_dir, "{}_report.json".format(stem))
+    if not os.path.isfile(report_path):
+        return {}
+    try:
+        with open(report_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                "report_path": report_path,
+                "confidence_triage": data.get("confidence_triage"),
+                "diagnostic_png_path": data.get("diagnostic_png_path"),
+            }
+    except Exception:
+        pass
+    return {"report_path": report_path}
+
+
 def one_click_auto_sew(
     repo_root=None,
     input_path=None,
@@ -303,11 +326,12 @@ def one_click_auto_sew(
     simulate_steps=0,
     allow_append=False,
     mock_vlm=False,
+    vlm_provider=None,
     timeout_sec=120,
     pattern_api=None,
     utility_api=None,
 ):
-    # type: (Optional[str], Optional[str], Optional[str], str, int, bool, bool, int, Optional[Any], Optional[Any]) -> Dict[str, Any]
+    # type: (Optional[str], Optional[str], Optional[str], str, int, bool, bool, Optional[str], int, Optional[Any], Optional[Any]) -> Dict[str, Any]
     """
     Full CLO macro workflow:
       1. Backup export current scene (when patterns exist or `input_path` is None)
@@ -343,9 +367,11 @@ def one_click_auto_sew(
         repo_root=root,
         category=category,
         mock_vlm=mock_vlm,
+        vlm_provider=vlm_provider,
         timeout_sec=timeout_sec,
     )
 
+    extras = _load_report_extras(engine_input, work_dir)
     import_res = import_engine_result(
         out_pattern_json,
         pattern_api=api,
@@ -356,17 +382,31 @@ def one_click_auto_sew(
     )
     elapsed = round(time.time() - t0, 3)
 
+    triage = extras.get("confidence_triage") or {}
+    triage_line = ""
+    if isinstance(triage, dict) and triage.get("seams"):
+        st = triage["seams"]
+        review_flag = " [REVIEW]" if triage.get("needs_manual_review") else " [OK]"
+        triage_line = "\nSeam Triage H/M/L: {}/{}/{}{}".format(
+            st.get("high", 0), st.get("medium", 0), st.get("low", 0), review_flag
+        )
+    diag_line = ""
+    if extras.get("diagnostic_png_path"):
+        diag_line = "\nDiagnostic PNG: {}".format(extras["diagnostic_png_path"])
+
     summary_msg = (
         "CLO Auto-Sew Complete ({}s)\n"
         "Patterns: {}\n"
         "Seam Groups: {}\n"
-        "Simulate Steps: {}\n"
+        "Simulate Steps: {}{}{}\n"
         "Output: {}"
     ).format(
         elapsed,
         import_res.get("pattern_count"),
         import_res.get("seam_group_count"),
         import_res.get("simulated_steps"),
+        triage_line,
+        diag_line,
         out_pattern_json,
     )
     _notify(util, summary_msg)
@@ -376,6 +416,9 @@ def one_click_auto_sew(
         "input_path": engine_input,
         "backup_json_path": backup_json_path,
         "output_pattern_json_path": out_pattern_json,
+        "report_path": extras.get("report_path"),
+        "confidence_triage": extras.get("confidence_triage"),
+        "diagnostic_png_path": extras.get("diagnostic_png_path"),
         "import_result": import_res,
         "elapsed_sec": elapsed,
     }

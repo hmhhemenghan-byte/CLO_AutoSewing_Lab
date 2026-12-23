@@ -1,5 +1,6 @@
 # Runtime & probe outputs
 phase0_output/
+clo_runs/
 
 # Python artifacts
 __pycache__/
