@@ -1,0 +1,67 @@
+# Phase 0 运行手册（CLO 3D 内嵌 Python 3.7 探针）
+
+本目录下的脚本**仅使用 Python 3.7 标准库**，专门用于在 CLO Standalone `v2025.0.128` 内实测 **Gate 0** 与 **Gate 1**。
+
+所有输出文件统一写入：`H:\CLO_AutoSewing_Lab\phase0_output\`（已在 `.gitignore` 中忽略，不会污染 Git 仓库）。
+
+## 脚本 1：`phase0_probe_scene.py`（Gate 0 & Gate 1a 只读探针）
+
+**操作步骤**：
+1. 打开 CLO Standalone。
+2. 载入任意一个**已有人台和服装**的场景（推荐 CLO 自带的简单 T 恤或基础款 `.zprj`，不要用重要未保存稿件）。
+3. 通过菜单 `Edit > Python Script` 选中并运行 `H:\CLO_AutoSewing_Lab\clo_bridge\phase0_probe_scene.py`（或者直接把该 `.py` 文件拖入 CLO 窗口）。
+4. 等待弹出 `Phase 0 Probe Complete` 提示框。
+
+**预期产出（位于 `phase0_output\`）**：
+- `probe_report.json`：Python 版本、6 个 API 模块导入结果、CLO 版本、版片摘要与异常记录
+- `pattern_0_info.json`：`GetPatternInformation(0)` 真实结构
+- `pattern_input_info.json`：`GetPatternInputInformation()` 真实结构
+- `exported_pattern.json`：`ExportPatternJSON` 真实结构
+- `exported_scene.dxf`：`export_api.ExportDXF` 导出样例
+- `arrangement_list.json`：当前人台所有安排点（`.arr`）名称与索引
+- `arrangement_of_patterns.json`：各版片当前绑定的安排点
+- `all_stitch_property.json`：场景所有缝合属性 JSON
+
+## 脚本 2：`phase0_test_auto_sew_and_arrange.py`（Gate 1b 端到端测试）
+
+**操作步骤**：
+1. 在 CLO Standalone 中新建一个**空白项目**，并加载一个**默认 CLO 人台**（确保场景中**没有任何版片**）。
+   - *安全保护*：如果检测到场景中已有版片，脚本会弹窗中止，绝不会覆盖或清空你的工作区。
+2. 通过 `Edit > Python Script` 运行 `H:\CLO_AutoSewing_Lab\clo_bridge\phase0_test_auto_sew_and_arrange.py`。
+3. 等待弹出 `Phase 0 E2E Test Complete` 提示框。
+
+**脚本验证的内容**：
+1. 调用 `CreatePatternWithPoints` 创建前后两片带**共线中点（缝合拆点）**的 6 顶点版片；
+2. 探测 `GetLineLength`，验证 **CLO 坐标单位**（mm / cm / m）、**中点是否被合并**、以及 **`_lineIndex` 顺序**；
+3. 查找人台安排点 `Body_Front_Center_3` 和 `Body_Back_Center_3`，调用 `SetArrangement` + `SetArrangementShapeStyle("Curved")` + `SetArrangementPosition` + `SetArrangementOrientation`；
+4. 调用 `AddSeamlinePairGroup` 在 5 组对应边（含拆分后的上下侧缝）上建立缝合；
+5. 调用 `ExportPatternJSON` 保存 `synthetic_2panel_exported.json`，观察新建版片/缝线/安排点如何序列化；
+6. 调用 `utility_api.Simulate(50)` 验证自动模拟。
+
+**预期产出**：
+- `e2e_test_report.json`
+- `synthetic_2panel_exported.json`
+
+## 脚本 3：`phase0_test_import_json_freesew.py`（Gate 1c 自由缝合与安排点回写验证）
+
+**操作步骤**：
+1. 在 CLO Standalone 中新建一个**空白项目**，加载一个**默认 CLO 人台**（确保场景中**没有任何版片**）。
+   - *安全保护*：同样带非空场景中止保护，绝不清空你的工作区。
+2. 通过 `Edit > Python Script` 运行 `H:\CLO_AutoSewing_Lab\clo_bridge\phase0_test_import_json_freesew.py`。
+3. 等待弹出 `Phase 0 Gate 1c (ImportPatternJSON Free-Sew) Complete` 提示框。
+
+**脚本验证的内容**：
+1. 不加任何中点顶点（保持 4 顶点矩形），仅通过 `ImportPatternJSON` 注入 `SeamLinePairGroupList[].PairList` 中的归一化周长区间 `LengthParam {fStart, fEnd}`（在侧缝中点 `0.361111` / `0.861111` 截断）；
+2. 同时直接通过 `ArrangementPointDataMap` 指定 `Body_Front_Center_3` / `Body_Back_Center_3`，验证是否无需再单独调用 `SetArrangement`；
+3. 回读版片边数（是否保持为 4 条未拆分的边）、缝合组数量、安排点绑定结果，并再导出 `test_freesew_roundtrip.json` 后执行 `Simulate(50)`。
+
+**预期产出**：
+- `test_freesew_input.json`
+- `freesew_import_report.json`
+- `test_freesew_roundtrip.json`
+
+## 常见问题排查
+
+- **找不到 `Edit > Python Script` 菜单**：请检查菜单 `Script` / `Edit` / `File > Script`，或将 `.py` 文件直接拖入 CLO 2D/3D 视口；若 CLO 弹出授权/API Key 提示，说明当前 OnlineAuth 账号受限于脚本权限（Gate 0 拦截），请截图提示文字反馈。
+- **报错找不到 `Body_Front_Center_3`**：可能是加载了自定义人台或未加载默认人台；先查看 `phase0_output\arrangement_list.json` 中的实际点名。
+- **若运行后 3D 视口异常或布片飞掉**：不要慌，先记录结果，把 `phase0_output\e2e_test_report.json` 和截图发回即可——我们正是为了确认坐标单位、缝合方向与 `_lineIndex` 顺序！

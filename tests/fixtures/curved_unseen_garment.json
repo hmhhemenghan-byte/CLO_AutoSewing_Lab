@@ -1,0 +1,267 @@
+{
+  "FabricList": [
+    {
+      "FabricName": "WOOL_TWILL_CUSTOM",
+      "FabricUUID": "FAB_CUSTOM_99",
+      "FabricType": "Woven",
+      "strBaseColorHexCode": "#2E4057",
+      "FabricContent": "100% Wool",
+      "CustomFabricMeta": {
+        "gsm": 280,
+        "warp_stretch": 1.02
+      }
+    }
+  ],
+  "SeamLinePairGroupList": [],
+  "GradingRuleTableList": [
+    {
+      "ID": 1,
+      "Name": "Size_M_Rule",
+      "DeltaX": 5.0,
+      "DeltaY": 2.5
+    }
+  ],
+  "PatternList": [
+    {
+      "ID": "CLO_CURVED_FRONT",
+      "CurrentFabricUUID": "FAB_CUSTOM_99",
+      "Name": "Front_Bodice",
+      "fGrainlineAngle": 0.0,
+      "strGrainlineOrientation": "One Way",
+      "IsClosed": true,
+      "strSuperImposeSide": "None",
+      "IsHalfSymmetric": false,
+      "CustomPatternTag": "preserve_me_front",
+      "ShapeInfo": {
+        "IsSlashed": false,
+        "LineList": [
+          {
+            "ID": "CF_L0",
+            "PointList": [
+              {"ID": "CF_P0", "PointType": "Straight", "GradingRuleID": 1, "Position": {"x": -220.0, "y": 0.0}},
+              {"ID": "CF_P1", "PointType": "Straight", "GradingRuleID": 1, "Position": {"x": 220.0, "y": 0.0}}
+            ]
+          },
+          {
+            "ID": "CF_L1",
+            "PointList": [
+              {"ID": "CF_P1", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 220.0, "y": 0.0}},
+              {"ID": "CF_P2", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 220.0, "y": 260.0}}
+            ]
+          },
+          {
+            "ID": "CF_L2",
+            "CustomCurveMeta": {"source": "clo_armhole_bezier"},
+            "FirstHandle": {"x": 165.0, "y": 285.0},
+            "SecondHandle": {"x": 155.0, "y": 365.0},
+            "PointList": [
+              {
+                "ID": "CF_P2",
+                "PointType": "Bezier",
+                "GradingRuleID": -1,
+                "Position": {"x": 220.0, "y": 260.0},
+                "HandleOut": {"x": 165.0, "y": 285.0}
+              },
+              {
+                "ID": "CF_P2M1",
+                "PointType": "Bezier",
+                "GradingRuleID": -1,
+                "Position": {"x": 165.0, "y": 285.0}
+              },
+              {
+                "ID": "CF_P2M2",
+                "PointType": "Bezier",
+                "GradingRuleID": -1,
+                "Position": {"x": 155.0, "y": 365.0}
+              },
+              {
+                "ID": "CF_P3",
+                "PointType": "Bezier",
+                "GradingRuleID": -1,
+                "Position": {"x": 155.0, "y": 435.0},
+                "HandleIn": {"x": 155.0, "y": 365.0}
+              }
+            ]
+          },
+          {
+            "ID": "CF_L3",
+            "PointList": [
+              {"ID": "CF_P3", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 155.0, "y": 435.0}},
+              {"ID": "CF_P4", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 75.0, "y": 460.0}}
+            ]
+          },
+          {
+            "ID": "CF_L4",
+            "ControlPoints": [[40.0, 365.0], [-40.0, 365.0]],
+            "PointList": [
+              {"ID": "CF_P4", "PointType": "Spline", "GradingRuleID": -1, "Position": {"x": 75.0, "y": 460.0}},
+              {"ID": "CF_P4M1", "PointType": "Spline", "GradingRuleID": -1, "Position": {"x": 0.0, "y": 388.0}},
+              {"ID": "CF_P5", "PointType": "Spline", "GradingRuleID": -1, "Position": {"x": -75.0, "y": 460.0}}
+            ]
+          },
+          {
+            "ID": "CF_L5",
+            "PointList": [
+              {"ID": "CF_P5", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": -75.0, "y": 460.0}},
+              {"ID": "CF_P6", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": -155.0, "y": 435.0}}
+            ]
+          },
+          {
+            "ID": "CF_L6",
+            "FirstHandle": {"x": -155.0, "y": 365.0},
+            "SecondHandle": {"x": -165.0, "y": 285.0},
+            "PointList": [
+              {"ID": "CF_P6", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": -155.0, "y": 435.0}},
+              {"ID": "CF_P6M1", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": -155.0, "y": 365.0}},
+              {"ID": "CF_P6M2", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": -165.0, "y": 285.0}},
+              {"ID": "CF_P7", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": -220.0, "y": 260.0}}
+            ]
+          },
+          {
+            "ID": "CF_L7",
+            "PointList": [
+              {"ID": "CF_P7", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": -220.0, "y": 260.0}},
+              {"ID": "CF_P0", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": -220.0, "y": 0.0}}
+            ]
+          }
+        ]
+      },
+      "InternalLineList": [
+        {
+          "ID": "CF_INT_DART_0",
+          "IsClosed": true,
+          "CustomInternalMeta": "front_waist_dart",
+          "LineList": [
+            {
+              "ID": "CF_D_L0",
+              "PointList": [
+                {"ID": "CF_D_P0", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 70.0, "y": 140.0}},
+                {"ID": "CF_D_P1", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 85.0, "y": 260.0}}
+              ]
+            },
+            {
+              "ID": "CF_D_L1",
+              "PointList": [
+                {"ID": "CF_D_P1", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 85.0, "y": 260.0}},
+                {"ID": "CF_D_P2", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 100.0, "y": 140.0}}
+              ]
+            },
+            {
+              "ID": "CF_D_L2",
+              "PointList": [
+                {"ID": "CF_D_P2", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 100.0, "y": 140.0}},
+                {"ID": "CF_D_P0", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 70.0, "y": 140.0}}
+              ]
+            }
+          ]
+        }
+      ],
+      "ButtonHeadList": [
+        {"ID": "BTN_HEAD_1", "Position": {"x": 0.0, "y": 300.0}}
+      ],
+      "ButtonHoleList": [
+        {"ID": "BTN_HOLE_1", "Position": {"x": 0.0, "y": 250.0}}
+      ],
+      "NotchList": [
+        {"ID": "CF_N0", "Position": {"x": 220.0, "y": 130.0}, "LineID": "CF_L1", "NotchType": "Slit"},
+        {"ID": "CF_N1", "Position": {"x": -220.0, "y": 130.0}, "LineID": "CF_L7", "NotchType": "Slit"}
+      ],
+      "AnnotationList": [
+        {"ID": "CF_ANN_0", "Text": "CUT 1 ON FOLD"}
+      ]
+    },
+    {
+      "ID": "CLO_CURVED_BACK",
+      "CurrentFabricUUID": "FAB_CUSTOM_99",
+      "Name": "Back_Bodice",
+      "fGrainlineAngle": 0.0,
+      "strGrainlineOrientation": "One Way",
+      "IsClosed": true,
+      "strSuperImposeSide": "None",
+      "IsHalfSymmetric": false,
+      "CustomPatternTag": "preserve_me_back",
+      "ShapeInfo": {
+        "IsSlashed": false,
+        "LineList": [
+          {
+            "ID": "CB_L0",
+            "PointList": [
+              {"ID": "CB_P0", "PointType": "Straight", "GradingRuleID": 1, "Position": {"x": 380.0, "y": 0.0}},
+              {"ID": "CB_P1", "PointType": "Straight", "GradingRuleID": 1, "Position": {"x": 820.0, "y": 0.0}}
+            ]
+          },
+          {
+            "ID": "CB_L1",
+            "PointList": [
+              {"ID": "CB_P1", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 820.0, "y": 0.0}},
+              {"ID": "CB_P2", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 820.0, "y": 260.0}}
+            ]
+          },
+          {
+            "ID": "CB_L2",
+            "PointList": [
+              {"ID": "CB_P2", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": 820.0, "y": 260.0}},
+              {"ID": "CB_P2M1", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": 765.0, "y": 285.0}},
+              {"ID": "CB_P2M2", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": 755.0, "y": 365.0}},
+              {"ID": "CB_P3", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": 755.0, "y": 435.0}}
+            ]
+          },
+          {
+            "ID": "CB_L3",
+            "PointList": [
+              {"ID": "CB_P3", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 755.0, "y": 435.0}},
+              {"ID": "CB_P4", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 675.0, "y": 460.0}}
+            ]
+          },
+          {
+            "ID": "CB_L4",
+            "PointList": [
+              {"ID": "CB_P4", "PointType": "Spline", "GradingRuleID": -1, "Position": {"x": 675.0, "y": 460.0}},
+              {"ID": "CB_P4M1", "PointType": "Spline", "GradingRuleID": -1, "Position": {"x": 600.0, "y": 436.0}},
+              {"ID": "CB_P5", "PointType": "Spline", "GradingRuleID": -1, "Position": {"x": 525.0, "y": 460.0}}
+            ]
+          },
+          {
+            "ID": "CB_L5",
+            "PointList": [
+              {"ID": "CB_P5", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 525.0, "y": 460.0}},
+              {"ID": "CB_P6", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 445.0, "y": 435.0}}
+            ]
+          },
+          {
+            "ID": "CB_L6",
+            "PointList": [
+              {"ID": "CB_P6", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": 445.0, "y": 435.0}},
+              {"ID": "CB_P6M1", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": 445.0, "y": 365.0}},
+              {"ID": "CB_P6M2", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": 435.0, "y": 285.0}},
+              {"ID": "CB_P7", "PointType": "Bezier", "GradingRuleID": -1, "Position": {"x": 380.0, "y": 260.0}}
+            ]
+          },
+          {
+            "ID": "CB_L7",
+            "PointList": [
+              {"ID": "CB_P7", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 380.0, "y": 260.0}},
+              {"ID": "CB_P0", "PointType": "Straight", "GradingRuleID": -1, "Position": {"x": 380.0, "y": 0.0}}
+            ]
+          }
+        ]
+      },
+      "InternalLineList": [],
+      "ButtonHeadList": [],
+      "ButtonHoleList": [],
+      "NotchList": [
+        {"ID": "CB_N0", "Position": {"x": 820.0, "y": 130.0}, "LineID": "CB_L1", "NotchType": "Slit"},
+        {"ID": "CB_N1", "Position": {"x": 380.0, "y": 130.0}, "LineID": "CB_L7", "NotchType": "Slit"}
+      ],
+      "AnnotationList": []
+    }
+  ],
+  "SymmetricDataList": [
+    {"SymmetricPatternID": "None", "OriginPatternID": "CLO_CURVED_FRONT"},
+    {"SymmetricPatternID": "None", "OriginPatternID": "CLO_CURVED_BACK"}
+  ],
+  "InstanceDataList": [
+    {"OriginPatternID": "CLO_CURVED_FRONT", "InstancePatternIDArray": []},
+    {"OriginPatternID": "CLO_CURVED_BACK", "InstancePatternIDArray": []}
+  ]
+}

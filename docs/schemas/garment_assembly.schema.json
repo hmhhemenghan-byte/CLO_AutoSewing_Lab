@@ -1,0 +1,271 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://clo-autosewing-lab.local/schemas/garment_assembly.schema.json",
+  "title": "GarmentAssembly",
+  "description": "Software-agnostic intermediate representation for 2D garment patterns, predicted sewing split points, 3D arrangement anchors, and seam pairs.",
+  "type": "object",
+  "required": ["schema_version", "metadata", "panels", "seams"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "metadata": {
+      "type": "object",
+      "required": ["source_format", "garment_category", "units"],
+      "additionalProperties": false,
+      "properties": {
+        "source_format": {
+          "type": "string",
+          "enum": ["dxf", "clo_scene", "ai_pdf"]
+        },
+        "source_path": {
+          "type": ["string", "null"]
+        },
+        "garment_category": {
+          "type": "string",
+          "enum": ["top", "bottom", "dress", "outerwear", "other"]
+        },
+        "units": {
+          "type": "string",
+          "enum": ["mm", "cm"]
+        },
+        "notes": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "panels": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/panel"
+      }
+    },
+    "seams": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/seam"
+      }
+    }
+  },
+  "$defs": {
+    "vertex": {
+      "type": "object",
+      "required": ["x", "y", "vertex_type", "is_sewing_split_point"],
+      "additionalProperties": false,
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "vertex_type": {
+          "type": "integer",
+          "enum": [0, 2, 3],
+          "description": "0=Straight, 2=Spline Curve, 3=Bezier Curve (matches CLO CreatePatternWithPoints)."
+        },
+        "is_sewing_split_point": {
+          "type": "boolean"
+        }
+      }
+    },
+    "segment": {
+      "type": "object",
+      "required": ["segment_index", "start_vertex", "end_vertex", "arc_length_mm", "is_internal"],
+      "additionalProperties": false,
+      "properties": {
+        "segment_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "start_vertex": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_vertex": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "arc_length_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "is_internal": {
+          "type": "boolean"
+        },
+        "inner_shape_index": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    "notch": {
+      "type": "object",
+      "required": ["x", "y"],
+      "additionalProperties": false,
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "segment_index": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "arc_ratio": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "notch_type": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "grainline": {
+      "type": "object",
+      "required": ["start_x", "start_y", "end_x", "end_y"],
+      "additionalProperties": false,
+      "properties": {
+        "start_x": { "type": "number" },
+        "start_y": { "type": "number" },
+        "end_x": { "type": "number" },
+        "end_y": { "type": "number" }
+      }
+    },
+    "arrangement": {
+      "type": "object",
+      "required": ["target_point_name", "shape_style", "position_x", "position_y", "offset", "orientation_deg", "confidence"],
+      "additionalProperties": false,
+      "properties": {
+        "target_point_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "shape_style": {
+          "type": "string",
+          "enum": ["Flat", "Curved"]
+        },
+        "position_x": { "type": "integer" },
+        "position_y": { "type": "integer" },
+        "offset": { "type": "integer" },
+        "orientation_deg": { "type": "integer" },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "panel": {
+      "type": "object",
+      "required": ["panel_id", "name", "semantic_role", "side", "vertices", "segments", "notches"],
+      "additionalProperties": false,
+      "properties": {
+        "panel_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string"
+        },
+        "semantic_role": {
+          "type": "string"
+        },
+        "side": {
+          "type": "string",
+          "enum": ["left", "right", "center", "unknown"]
+        },
+        "vertices": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/vertex" }
+        },
+        "segments": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/segment" }
+        },
+        "notches": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/notch" }
+        },
+        "grainline": {
+          "anyOf": [
+            { "$ref": "#/$defs/grainline" },
+            { "type": "null" }
+          ]
+        },
+        "arrangement": {
+          "anyOf": [
+            { "$ref": "#/$defs/arrangement" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "seam": {
+      "type": "object",
+      "required": [
+        "seam_id",
+        "panel_a",
+        "segment_a",
+        "inner_shape_a",
+        "panel_b",
+        "segment_b",
+        "inner_shape_b",
+        "direction_a",
+        "direction_b",
+        "seam_type",
+        "confidence",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "seam_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "panel_a": {
+          "type": "string",
+          "minLength": 1
+        },
+        "segment_a": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inner_shape_a": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "panel_b": {
+          "type": "string",
+          "minLength": 1
+        },
+        "segment_b": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "inner_shape_b": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        },
+        "direction_a": {
+          "type": "boolean"
+        },
+        "direction_b": {
+          "type": "boolean"
+        },
+        "seam_type": {
+          "type": "string",
+          "enum": ["outline_outline", "outline_inner", "inner_inner"]
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

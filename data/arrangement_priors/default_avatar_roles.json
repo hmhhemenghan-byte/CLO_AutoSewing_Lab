@@ -1,0 +1,136 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Original role-to-arrangement-point prior table mapping semantic garment panel roles to standard CLO avatar arrangement anchor names. Verify exact names against phase0_output/arrangement_list.json for your target avatar.",
+  "roles": {
+    "bodice_front": {
+      "category": ["top", "dress", "outerwear"],
+      "target_point_name": "Body_Front_Center_3",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "bodice_back": {
+      "category": ["top", "dress", "outerwear"],
+      "target_point_name": "Body_Back_Center_3",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "sleeve_left": {
+      "category": ["top", "dress", "outerwear"],
+      "target_point_name": "Arm_Outside_2_L",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "sleeve_right": {
+      "category": ["top", "dress", "outerwear"],
+      "target_point_name": "Arm_Outside_2_R",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "collar": {
+      "category": ["top", "dress", "outerwear"],
+      "target_point_name": "Neck_Back",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "cuff_left": {
+      "category": ["top", "dress", "outerwear"],
+      "target_point_name": "Wrist_Outside_L",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "cuff_right": {
+      "category": ["top", "dress", "outerwear"],
+      "target_point_name": "Wrist_Outside_R",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "waistband": {
+      "category": ["bottom", "dress"],
+      "target_point_name": "Body_Front_Waist",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "skirt_front": {
+      "category": ["bottom", "dress"],
+      "target_point_name": "Leg_Skirt_Front",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "skirt_back": {
+      "category": ["bottom", "dress"],
+      "target_point_name": "Leg_Skirt_Back",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "pant_front_left": {
+      "category": ["bottom"],
+      "target_point_name": "Leg_Front_L",
+      "fallback_point_name": "Leg_Skirt_Front",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "pant_front_right": {
+      "category": ["bottom"],
+      "target_point_name": "Leg_Front_R",
+      "fallback_point_name": "Leg_Skirt_Front",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "pant_back_left": {
+      "category": ["bottom"],
+      "target_point_name": "Leg_Back_L",
+      "fallback_point_name": "Leg_Skirt_Back",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    },
+    "pant_back_right": {
+      "category": ["bottom"],
+      "target_point_name": "Leg_Back_R",
+      "fallback_point_name": "Leg_Skirt_Back",
+      "shape_style": "Curved",
+      "position_x": 0,
+      "position_y": 50,
+      "offset": 0,
+      "orientation_deg": 0
+    }
+  }
+}

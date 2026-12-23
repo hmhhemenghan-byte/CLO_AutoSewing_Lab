@@ -1,0 +1,30 @@
+# Runtime & probe outputs
+phase0_output/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Environment & secrets
+.env
+.env.*
+
+# Local garment / CAD sample files
+*.zprj
+*.zpac
+*.dxf
+*.obj
+*.avt
+*.fbx
+*.gltf
+*.glb
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
