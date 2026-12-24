@@ -24,10 +24,24 @@ from .neural_classifier import (
     extract_panel_role_features,
 )
 from .neural_matcher import (
+    DEFAULT_DUSTBIN_ALPHA,
+    DEFAULT_MULTI_EDGE_THRESHOLD,
+    DEFAULT_PRIMARY_THRESHOLD,
     DEFAULT_SEAM_GNN_ONNX_PATH,
+    Eq6DecodedEdge,
     NeuralSeamCandidate,
     NeuralSeamMatcher,
+    calibrate_seam_confidence,
     load_default_seam_scorer,
+    symmetrize_probability_matrix,
+)
+from .retrain import (
+    DEFAULT_FEEDBACK_JSONL_PATH,
+    DEFAULT_MODELS_DIR,
+    RetrainInProgressError,
+    RetrainJobManager,
+    reconstruct_panel_pair_graphs_from_records,
+    retrain_from_feedback,
 )
 from .scorer import OnnxSeamScorer, SeamScorer, SinkhornGeometricScorer
 
@@ -51,8 +65,20 @@ __all__ = [
     "extract_panel_role_features",
     "extract_assembly_panel_role_features",
     "NeuralPanelClassifier",
+    "DEFAULT_DUSTBIN_ALPHA",
+    "DEFAULT_MULTI_EDGE_THRESHOLD",
+    "DEFAULT_PRIMARY_THRESHOLD",
     "DEFAULT_SEAM_GNN_ONNX_PATH",
+    "Eq6DecodedEdge",
     "NeuralSeamCandidate",
     "NeuralSeamMatcher",
+    "calibrate_seam_confidence",
     "load_default_seam_scorer",
+    "symmetrize_probability_matrix",
+    "DEFAULT_FEEDBACK_JSONL_PATH",
+    "DEFAULT_MODELS_DIR",
+    "RetrainInProgressError",
+    "RetrainJobManager",
+    "reconstruct_panel_pair_graphs_from_records",
+    "retrain_from_feedback",
 ]

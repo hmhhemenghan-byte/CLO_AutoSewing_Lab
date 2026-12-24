@@ -6,12 +6,20 @@ Usage inside CLO 3D:
   Drag and drop this file into the CLO viewport OR select it via
   `Edit > Python Script`.
 
-Optional environment variables:
-  CLO_AUTOSEW_CATEGORY        auto | top | bottom | dress | outerwear (default: auto)
-  CLO_AUTOSEW_SIMULATE_STEPS  integer steps to simulate after import (default: 50)
-  CLO_AUTOSEW_VLM_PROVIDER    rules | mock | openai | gemini (default: rules)
-  CLO_AUTOSEW_OUTPUT_DIR      custom run folder (default: <repo>/clo_runs/run_<timestamp>)
-  CLO_AUTOSEW_INPUT_PATH      optional external DXF/SVG/PDF/AI/JSON file instead of active scene
+Configuration precedence (highest to lowest):
+  1. Environment variables:
+       CLO_AUTOSEW_MODE            rules | neural | ollama
+       CLO_AUTOSEW_NEURAL          1 | 0 (true | false)
+       CLO_AUTOSEW_VLM_PROVIDER    rules | mock | openai | gemini | ollama | neural
+       CLO_AUTOSEW_SEAM_SCORER     rules | sinkhorn | onnx
+       CLO_AUTOSEW_AUTO_REPAIR     1 | 0 (true | false)
+       CLO_AUTOSEW_CATEGORY        auto | top | bottom | dress | outerwear | other
+       CLO_AUTOSEW_SIMULATE_STEPS  integer steps to simulate after import
+       CLO_AUTOSEW_OUTPUT_DIR      custom run folder (default: <repo>/clo_runs/run_<timestamp>)
+       CLO_AUTOSEW_INPUT_PATH      optional external DXF/SVG/PDF/AI/JSON file instead of active scene
+       CLO_AUTOSEW_CONFIG          optional explicit path to autosew_config.json
+  2. Persistent `autosew_config.json` (<repo>/autosew_config.json or ~/.clo_autosew/autosew_config.json)
+  3. Built-in defaults (mode=rules, category=auto, simulate_steps=50, auto_repair=True)
 
 Compatibility:
   Strictly pure Python 3.7.9 standard library only.
@@ -48,13 +56,6 @@ def _safe_notify(message):
         print("[DisplayMessageBox failed] {}: {}".format(type(exc).__name__, exc))
 
 
-def _parse_int_env(name, default_val):
-    raw = os.environ.get(name)
-    if raw is None or not str(raw).strip():
-        return default_val
-    return int(str(raw).strip())
-
-
 def main(pattern_api=None, utility_api=None):
     root = _repo_root()
     if root not in sys.path:
@@ -63,25 +64,31 @@ def main(pattern_api=None, utility_api=None):
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     default_out = os.path.join(root, "clo_runs", "run_{}".format(timestamp))
     output_dir = os.environ.get("CLO_AUTOSEW_OUTPUT_DIR") or default_out
-    category = (os.environ.get("CLO_AUTOSEW_CATEGORY") or "auto").strip()
-    vlm_provider = (os.environ.get("CLO_AUTOSEW_VLM_PROVIDER") or "rules").strip()
     input_path = os.environ.get("CLO_AUTOSEW_INPUT_PATH") or None
-    simulate_steps = 50
+    config_path = (os.environ.get("CLO_AUTOSEW_CONFIG") or "").strip() or None
 
     try:
-        simulate_steps = _parse_int_env("CLO_AUTOSEW_SIMULATE_STEPS", 50)
         if not os.path.exists(output_dir):
             os.makedirs(output_dir)
 
         bridge_mod = _load_bridge_module(root)
+        opts = bridge_mod.resolve_bridge_options(
+            repo_root=root,
+            config_path=config_path,
+        )
 
         return bridge_mod.one_click_auto_sew(
             repo_root=root,
             input_path=input_path,
             output_dir=output_dir,
-            category=category,
-            simulate_steps=simulate_steps,
-            vlm_provider=vlm_provider,
+            category=opts["category"],
+            simulate_steps=opts["simulate_steps"],
+            vlm_provider=opts["vlm_provider"],
+            seam_scorer=opts["seam_scorer"],
+            neural=opts["neural"],
+            auto_repair=opts["auto_repair"],
+            config_path=config_path,
+            mode=opts["mode"],
             pattern_api=pattern_api,
             utility_api=utility_api,
         )

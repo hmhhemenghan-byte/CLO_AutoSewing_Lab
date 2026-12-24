@@ -5,7 +5,7 @@ Usage:
     python -m core_engine.batch --input-dir <dir> --output-dir <dir> \
         [--category auto|top|bottom|dress|outerwear|other] \
         [--vlm-provider rules|mock|openai|gemini|ollama|neural] \
-        [--seam-scorer rules|sinkhorn|onnx] [--neural] [--recursive] [--no-diagnostic]
+        [--seam-scorer rules|sinkhorn|onnx] [--neural] [--recursive] [--no-diagnostic] [--no-auto-repair]
 """
 
 import argparse
@@ -78,6 +78,7 @@ def run_batch_pipeline(
     seam_scorer: str = "rules",
     recursive: bool = False,
     render_diagnostic: bool = True,
+    auto_repair: bool = True,
     arrangement_list_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Run auto-sewing pipeline on every supported file in `input_dir` with error isolation."""
@@ -114,6 +115,7 @@ def run_batch_pipeline(
                 seam_scorer=seam_scorer,
                 arrangement_list_path=arrangement_list_path,
                 render_diagnostic=render_diagnostic,
+                auto_repair=bool(auto_repair),
             )
             triage = out.report["confidence_triage"]
             if triage.get("needs_manual_review"):
@@ -157,6 +159,7 @@ def run_batch_pipeline(
         "garment_category": garment_category,
         "vlm_provider": vlm_provider,
         "seam_scorer": seam_scorer,
+        "auto_repair": bool(auto_repair),
         "recursive": bool(recursive),
         "total_files": len(candidates),
         "succeeded": succeeded,
@@ -207,6 +210,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--recursive", action="store_true", help="Recurse into subdirectories.")
     parser.add_argument("--no-diagnostic", action="store_true", help="Skip rendering *_diagnostic.png overlays.")
+    parser.add_argument(
+        "--no-auto-repair",
+        action="store_true",
+        help="Disable pre-drape 3D physics auto-repair before emitting CLO PatternJSON.",
+    )
     parser.add_argument("--arrangement-list", default=None, help="Optional override path to arrangement_list.json.")
     return parser
 
@@ -224,6 +232,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seam_scorer=seam_scorer,
         recursive=args.recursive,
         render_diagnostic=not args.no_diagnostic,
+        auto_repair=not args.no_auto_repair,
         arrangement_list_path=args.arrangement_list,
     )
     print(

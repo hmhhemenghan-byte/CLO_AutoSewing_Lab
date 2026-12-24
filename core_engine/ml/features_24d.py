@@ -237,6 +237,14 @@ def _default_intervals_for_panel(
 ) -> List[BoundaryInterval]:
     anchors = extract_panel_anchors(panel, context)
     intervals = segment_panel_boundaries(panel, anchors, contour)
+    if len(intervals) < 3 and contour.total_length_mm > 20.0:
+        intervals = segment_panel_boundaries(
+            panel,
+            anchors,
+            contour,
+            include_notches=True,
+            include_curvature_extrema=True,
+        )
     if intervals:
         return intervals
 

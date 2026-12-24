@@ -4,8 +4,9 @@ interval alignment, and pre-split discrete IR reconstruction.
 """
 
 from dataclasses import dataclass, field
+import itertools
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from core_engine.ir import (
     EdgeSegment,
@@ -367,6 +368,8 @@ def _merged_chain_cost(
     w_split: float,
     opposite_sense: bool,
     reverse_b: bool,
+    pair_cost_fn: Optional[Callable[[Sequence[BoundaryInterval], Sequence[BoundaryInterval]], float]] = None,
+    w_neural: float = 0.45,
 ) -> float:
     len_a = sum(iv.length_mm for iv in sub_a)
     len_b = sum(iv.length_mm for iv in sub_b)
@@ -395,12 +398,15 @@ def _merged_chain_cost(
     curv_cost = abs(curv_a + curv_b)
 
     split_penalty = float(len(sub_a) + len(sub_b) - 2)
-    return (
+    base_cost = (
         w_len * len_cost
         + w_notch * notch_cost
         + w_curv * curv_cost
         + w_split * split_penalty
     )
+    if pair_cost_fn is not None:
+        base_cost += float(w_neural) * float(pair_cost_fn(sub_a, sub_b))
+    return base_cost
 
 
 def _chain_to_param_span(
@@ -454,11 +460,16 @@ def dp_match_intervals(
     direction_a: bool = True,
     direction_b: bool = False,
     reverse_b: bool = False,
+    pair_cost_fn: Optional[Callable[[Sequence[BoundaryInterval], Sequence[BoundaryInterval]], float]] = None,
+    w_neural: float = 0.45,
 ) -> List[Tuple[NormalizedInterval, NormalizedInterval, float]]:
     """
     Optimal monotone M:N dynamic programming alignment between two boundary
     sequences `intervals_a` (length M) and `intervals_b` (length N) supporting
     1:1, M:1, 1:N, and M:N merge/split transitions.
+
+    When `pair_cost_fn` is provided, adds `w_neural * pair_cost_fn(sub_a, sub_b)`
+    to each merge/split candidate transition cost.
 
     Returns non-wrapping `(NormalizedInterval, NormalizedInterval, cost)` tuples.
     Any interval wrapping `1.0 / 0.0` is automatically split into two valid
@@ -496,6 +507,8 @@ def dp_match_intervals(
                         w_split=w_split,
                         opposite_sense=opposite_sense,
                         reverse_b=reverse_b,
+                        pair_cost_fn=pair_cost_fn,
+                        w_neural=w_neural,
                     )
                     cand = dp[i][j] + step_cost
                     if cand < dp[i + da][j + db]:
@@ -513,6 +526,8 @@ def dp_match_intervals(
             w_split=w_split,
             opposite_sense=opposite_sense,
             reverse_b=reverse_b,
+            pair_cost_fn=pair_cost_fn,
+            w_neural=w_neural,
         )
         steps = [(0, m, 0, n, full_cost)]
     else:
@@ -602,6 +617,269 @@ def dp_match_intervals(
                 )
 
     return results
+
+
+def _unwrapped_interval_offset(
+    p: float,
+    start_param: float,
+    wraps: bool,
+) -> float:
+    if not wraps:
+        return p - start_param
+    if p >= start_param - 1e-9:
+        return max(0.0, p - start_param)
+    return (1.0 - start_param) + p
+
+
+def _build_subdivision_candidates(
+    composite_iv: BoundaryInterval,
+    weights: Sequence[float],
+    contour: ContourParam,
+    anchors: Sequence[ContourAnchor],
+    *,
+    snap_to_anchors: bool = True,
+    snap_tol_mm: float = 15.0,
+) -> List[Tuple[float, float, bool]]:
+    """
+    Generate ordered `(raw_start_param, raw_end_param, wraps_k)` spans along
+    `composite_iv` (handling `wraps_origin=True` via unwrapped offset space).
+    """
+    wraps = composite_iv.wraps_origin
+    span = (
+        (1.0 - composite_iv.start_param) + composite_iv.end_param
+        if wraps
+        else (composite_iv.end_param - composite_iv.start_param)
+    )
+    if span <= 1e-9 or len(weights) <= 1:
+        return [(composite_iv.start_param, composite_iv.end_param, wraps)]
+
+    tot_w = sum(max(1e-3, float(w)) for w in weights)
+    if tot_w <= 1e-9:
+        return [(composite_iv.start_param, composite_iv.end_param, wraps)]
+
+    candidate_offsets: List[float] = []
+    if snap_to_anchors:
+        for a in anchors:
+            if a.kind not in ("notch", "curvature_extremum"):
+                continue
+            if not _param_in_interval(a.param, composite_iv.start_param, composite_iv.end_param, wraps, tol=1e-6):
+                continue
+            off = _unwrapped_interval_offset(a.param, composite_iv.start_param, wraps)
+            if 1e-4 < off < span - 1e-4:
+                candidate_offsets.append(off)
+
+    eps = min(1e-5, span / max(len(weights) * 10.0, 1.0))
+    split_offsets: List[float] = [0.0]
+    acc = 0.0
+    total_len = max(contour.total_length_mm, 1e-6)
+    for w in weights[:-1]:
+        acc += max(1e-3, float(w))
+        target_off = span * (acc / tot_w)
+        best_off = target_off
+        if candidate_offsets:
+            best_dist = float(snap_tol_mm)
+            for cand_off in candidate_offsets:
+                d_mm = abs(cand_off - target_off) * total_len
+                if d_mm < best_dist:
+                    best_dist = d_mm
+                    best_off = cand_off
+        if best_off > split_offsets[-1] + eps and best_off < span - eps:
+            split_offsets.append(best_off)
+        else:
+            clamped = max(split_offsets[-1] + eps, min(span - eps, target_off))
+            if split_offsets[-1] < clamped < span:
+                split_offsets.append(clamped)
+            elif span - split_offsets[-1] > 2.0 * eps:
+                split_offsets.append(0.5 * (split_offsets[-1] + span))
+    split_offsets.append(span)
+
+    u_origin = (1.0 - composite_iv.start_param) if wraps else float("inf")
+    raw_spans: List[Tuple[float, float, bool]] = []
+    for k in range(len(split_offsets) - 1):
+        u0 = split_offsets[k]
+        u1 = split_offsets[k + 1]
+        if u1 <= u0 + 1e-8:
+            continue
+        if not wraps:
+            sp = composite_iv.start_param + u0
+            ep = composite_iv.start_param + u1
+            raw_spans.append((sp, ep, False))
+        else:
+            crosses = u0 < u_origin - 1e-6 and u1 > u_origin + 1e-6
+            if abs(u0 - u_origin) <= 1e-6:
+                sp = 0.0
+            else:
+                sp = (composite_iv.start_param + u0) % 1.0
+            if abs(u1 - u_origin) <= 1e-6:
+                ep = 1.0
+            else:
+                ep = (composite_iv.start_param + u1) % 1.0
+            raw_spans.append((sp, ep, crosses))
+    return raw_spans
+
+
+def _materialize_non_wrapping_intervals(
+    composite_iv: BoundaryInterval,
+    raw_spans: Sequence[Tuple[float, float, bool]],
+    contour: ContourParam,
+) -> List[BoundaryInterval]:
+    """
+    Convert logical spans (some possibly crossing `1.0 / 0.0`) into strictly
+    non-wrapping, non-overlapping `BoundaryInterval`s.
+    """
+    out: List[BoundaryInterval] = []
+    for sp, ep, crosses in raw_spans:
+        pieces: List[Tuple[float, float]] = []
+        if crosses or (sp > ep + 1e-6):
+            if 1.0 - sp > 1e-6:
+                pieces.append((sp, 1.0))
+            if ep > 1e-6:
+                pieces.append((0.0, ep))
+        elif ep > sp + 1e-8:
+            pieces.append((sp, ep))
+
+        for ps, pe in pieces:
+            length_mm = contour.interval_length_mm(ps, pe, wrap=False)
+            if length_mm <= 1e-6:
+                continue
+            mean_k = contour.mean_signed_curvature(ps, pe, wrap=False)
+            n_params = [
+                np_val
+                for np_val in composite_iv.notch_params
+                if ps - 1e-6 <= np_val <= pe + 1e-6
+            ]
+            out.append(
+                BoundaryInterval(
+                    panel_id=composite_iv.panel_id,
+                    start_param=max(0.0, min(1.0, ps)),
+                    end_param=max(0.0, min(1.0, pe)),
+                    length_mm=length_mm,
+                    mean_curvature=mean_k,
+                    notch_params=n_params,
+                    anchors=composite_iv.anchors,
+                    is_closed_loop=False,
+                )
+            )
+    return out
+
+
+def predict_neural_split_assignment(
+    composite_iv: BoundaryInterval,
+    target_intervals: Sequence[BoundaryInterval],
+    contour: ContourParam,
+    anchors: Sequence[ContourAnchor],
+    *,
+    pair_score_fn: Optional[Callable[[BoundaryInterval, BoundaryInterval], float]] = None,
+    snap_tol_mm: float = 15.0,
+) -> Tuple[List[BoundaryInterval], List[BoundaryInterval]]:
+    """
+    Compute optimal split sub-intervals along `composite_iv` and the corresponding
+    ordered target sequence `(sub_intervals, ordered_targets)`.
+    """
+    targets = list(target_intervals)
+    k = len(targets)
+    if k <= 1:
+        if composite_iv.wraps_origin:
+            raw = [(composite_iv.start_param, composite_iv.end_param, True)]
+            return (_materialize_non_wrapping_intervals(composite_iv, raw, contour), targets)
+        return ([composite_iv], targets)
+
+    if pair_score_fn is not None and 2 <= k <= 4:
+        perm_indices = list(itertools.permutations(range(k)))
+        snap_modes = (True, False)
+    else:
+        perm_indices = [tuple(range(k))]
+        snap_modes = (True,)
+
+    best_score = -float("inf")
+    best_raw_spans: Optional[List[Tuple[float, float, bool]]] = None
+    best_targets: List[BoundaryInterval] = targets
+
+    for perm in perm_indices:
+        ordered_tgts = [targets[idx] for idx in perm]
+        weights = [max(1e-3, float(t.length_mm)) for t in ordered_tgts]
+        for use_snap in snap_modes:
+            raw_spans = _build_subdivision_candidates(
+                composite_iv,
+                weights,
+                contour,
+                anchors,
+                snap_to_anchors=use_snap,
+                snap_tol_mm=snap_tol_mm,
+            )
+            if len(raw_spans) != k:
+                continue
+
+            geom_score = 0.0
+            neural_score = 0.0
+            for (sp, ep, crosses), tgt in zip(raw_spans, ordered_tgts):
+                sub_len = contour.interval_length_mm(sp, ep, wrap=crosses)
+                len_err = abs(sub_len - tgt.length_mm) / max(sub_len, tgt.length_mm, 1.0)
+                geom_score -= len_err
+                if pair_score_fn is not None:
+                    sub_iv = BoundaryInterval(
+                        panel_id=composite_iv.panel_id,
+                        start_param=sp,
+                        end_param=ep,
+                        length_mm=sub_len,
+                        mean_curvature=contour.mean_signed_curvature(sp, ep, wrap=crosses),
+                        notch_params=[
+                            np_val
+                            for np_val in composite_iv.notch_params
+                            if _param_in_interval(np_val, sp, ep, crosses, tol=1e-6)
+                        ],
+                        anchors=composite_iv.anchors,
+                        is_closed_loop=False,
+                    )
+                    neural_score += float(pair_score_fn(sub_iv, tgt))
+
+            snap_bonus = 0.01 if use_snap else 0.0
+            total_score = neural_score + 0.5 * geom_score + snap_bonus
+            if total_score > best_score:
+                best_score = total_score
+                best_raw_spans = raw_spans
+                best_targets = ordered_tgts
+
+    if best_raw_spans is None:
+        weights = [max(1e-3, float(t.length_mm)) for t in targets]
+        best_raw_spans = _build_subdivision_candidates(
+            composite_iv,
+            weights,
+            contour,
+            anchors,
+            snap_to_anchors=True,
+            snap_tol_mm=snap_tol_mm,
+        )
+        best_targets = targets
+
+    emitted = _materialize_non_wrapping_intervals(composite_iv, best_raw_spans, contour)
+    if not emitted:
+        return ([composite_iv], best_targets)
+    return (emitted, best_targets)
+
+
+def predict_neural_split_points(
+    composite_iv: BoundaryInterval,
+    target_intervals: Sequence[BoundaryInterval],
+    contour: ContourParam,
+    anchors: Sequence[ContourAnchor],
+    *,
+    pair_score_fn: Optional[Callable[[BoundaryInterval, BoundaryInterval], float]] = None,
+) -> List[BoundaryInterval]:
+    """
+    Split an unsplit `composite_iv` against `K >= 2` `target_intervals` using
+    proportional length weights, anchor snapping (`notch` / `curvature_extremum`
+    within 15 mm), explicit `wraps_origin=True` unwrapping across `1.0 / 0.0`,
+    and neural + geometric permutation/snap scoring when `pair_score_fn` is set.
+    """
+    sub_ivs, _ = predict_neural_split_assignment(
+        composite_iv,
+        target_intervals,
+        contour,
+        anchors,
+        pair_score_fn=pair_score_fn,
+    )
+    return sub_ivs
 
 
 def build_presplit_ir(

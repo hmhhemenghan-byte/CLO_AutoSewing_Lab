@@ -30,9 +30,11 @@ from core_engine.physics import (
     auto_repair_assembly,
 )
 from core_engine.semantics import (
+    ArrangementMapper,
     GeometryRuleClassifier,
     MockVLMClassifier,
     PanelClassifierBackend,
+    SeamMatcher,
     apply_semantics_and_matching,
     compute_confidence_triage,
     create_vlm_classifier,
@@ -63,6 +65,62 @@ def _normalize_category(category: str) -> str:
     if norm in ("auto", ""):
         return "other"
     return norm
+
+
+def _disambiguate_colliding_front_back_arrangements(
+    assembly: GarmentAssembly,
+    context: AssemblyContext,
+    *,
+    arrangement_list_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """
+    When pure-geometry classification assigns two symmetric panels (e.g. identical
+    skirt_front and skirt_back pieces) to the exact same center front/back avatar
+    anchor with ambiguous confidence (< 0.65) while the mirror anchor is unoccupied,
+    disambiguate them onto complementary front/back anchors before seam matching.
+    """
+    mirror_pairs = (
+        ("Leg_Skirt_Back", "Leg_Skirt_Front", "skirt_back", "skirt_front"),
+        ("Body_Back_Center_3", "Body_Front_Center_3", "bodice_back", "bodice_front"),
+    )
+    used_anchors = {
+        p.arrangement.target_point_name
+        for p in assembly.panels
+        if p.arrangement is not None
+    }
+    mapper = ArrangementMapper(arrangement_list_path=arrangement_list_path)
+
+    for anc_a, anc_b, role_a, role_b in mirror_pairs:
+        for src_anc, dst_anc, dst_role in ((anc_a, anc_b, role_b), (anc_b, anc_a, role_a)):
+            if dst_anc in used_anchors:
+                continue
+            colliding = [
+                p
+                for p in assembly.panels
+                if p.arrangement is not None
+                and p.arrangement.target_point_name == src_anc
+                and float(p.arrangement.confidence) < 0.65
+                and not p.semantic_role.startswith("lining")
+            ]
+            if len(colliding) != 2:
+                continue
+            # Prefer moving the panel whose name/id hints at dst_role, else index 0
+            hint_tok = "front" if "front" in dst_role else "back"
+            mover = next(
+                (p for p in colliding if hint_tok in p.name.lower() or hint_tok in p.panel_id.lower()),
+                colliding[0],
+            )
+            mover.semantic_role = dst_role
+            mover.side = "center"
+            conf_keep = float(mover.arrangement.confidence) if mover.arrangement else 0.5
+            mover.arrangement = None
+            mapper.map_panel(
+                mover,
+                garment_category=assembly.metadata.garment_category,
+                context=context,
+                confidence=conf_keep,
+            )
+            used_anchors.add(dst_anc)
 
 
 def run_auto_sewing_pipeline(
@@ -118,20 +176,45 @@ def run_auto_sewing_pipeline(
         arrangement_list_path=arrangement_list_path,
         run_seam_matching=(norm_seam_scorer == "rules"),
     )
+    if norm_seam_scorer in ("onnx", "sinkhorn"):
+        _disambiguate_colliding_front_back_arrangements(
+            assembly,
+            context,
+            arrangement_list_path=arrangement_list_path,
+        )
 
     seam_gnn_onnx_used = False
     seam_gnn_model_path: Optional[str] = None
     seam_scorer_latency_ms: Optional[float] = None
+    neuro_symbolic_fusion = False
     if norm_seam_scorer == "onnx":
         neural_matcher = NeuralSeamMatcher(fallback_to_sinkhorn=True)
-        neural_matcher.match_assembly(assembly, context, clear_existing=True)
+        SeamMatcher().match_assembly(
+            assembly,
+            context,
+            clear_existing=True,
+            neural_matcher=neural_matcher,
+            seam_scorer_mode="onnx",
+        )
         seam_gnn_onnx_used = bool(neural_matcher.using_onnx)
         seam_gnn_model_path = str(DEFAULT_SEAM_GNN_ONNX_PATH) if seam_gnn_onnx_used else None
         seam_scorer_latency_ms = round(float(neural_matcher.last_latency_ms), 3)
+        neuro_symbolic_fusion = True
     elif norm_seam_scorer == "sinkhorn":
         sinkhorn_matcher = NeuralSeamMatcher(scorer=SinkhornGeometricScorer())
-        sinkhorn_matcher.match_assembly(assembly, context, clear_existing=True)
+        SeamMatcher().match_assembly(
+            assembly,
+            context,
+            clear_existing=True,
+            neural_matcher=sinkhorn_matcher,
+            seam_scorer_mode="sinkhorn",
+        )
         seam_scorer_latency_ms = round(float(sinkhorn_matcher.last_latency_ms), 3)
+        neuro_symbolic_fusion = True
+
+    multi_edge_groups = len(
+        {sp.group_key for sp in context.seam_intervals if sp.group_key}
+    )
 
     panel_role_onnx_used = isinstance(resolved_backend, NeuralPanelClassifier) and bool(
         resolved_backend.using_onnx
@@ -155,6 +238,8 @@ def run_auto_sewing_pipeline(
         "seam_gnn_onnx_used": seam_gnn_onnx_used,
         "seam_gnn_model_path": seam_gnn_model_path,
         "seam_scorer_latency_ms": seam_scorer_latency_ms,
+        "neuro_symbolic_fusion": neuro_symbolic_fusion,
+        "multi_edge_groups": multi_edge_groups,
     }
 
     avatar_proxy = AvatarProxy(arrangement_list_path=arrangement_list_path)

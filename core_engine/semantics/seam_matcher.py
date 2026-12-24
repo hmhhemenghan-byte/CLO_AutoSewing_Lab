@@ -5,8 +5,9 @@ Semantic-aware seam matching, shell/lining isolation, dart & self-seam pairing,
 """
 
 from dataclasses import dataclass
+import itertools
 import math
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -21,6 +22,7 @@ from core_engine.geometry.features import (
 from core_engine.geometry.segmentation import (
     BoundaryInterval,
     dp_match_intervals,
+    predict_neural_split_assignment,
     segment_panel_boundaries,
 )
 from core_engine.ir import (
@@ -32,6 +34,9 @@ from core_engine.ir import (
     SeamIntervalPair,
     SeamPair,
 )
+
+if TYPE_CHECKING:
+    from core_engine.ml.neural_matcher import NeuralSeamMatcher
 
 
 @dataclass
@@ -411,6 +416,244 @@ def _bipartite_match_edges(
     return matched
 
 
+def _interval_spans_01(
+    start_param: float,
+    end_param: float,
+    *,
+    wraps: bool = False,
+) -> List[Tuple[float, float]]:
+    if wraps or start_param > end_param + 1e-6:
+        if wraps:
+            out: List[Tuple[float, float]] = []
+            if 1.0 - start_param > 1e-6:
+                out.append((start_param, 1.0))
+            if end_param > 1e-6:
+                out.append((0.0, end_param))
+            return out
+        return [(end_param, start_param)]
+    return [(start_param, end_param)]
+
+
+def _spans_overlap(a_lo: float, a_hi: float, b_lo: float, b_hi: float) -> float:
+    return max(0.0, min(a_hi, b_hi) - max(a_lo, b_lo))
+
+
+def _panel_role_confidence(pa: _PanelAnalysis) -> float:
+    role = pa.panel.semantic_role
+    if role in ("other", "unknown", ""):
+        return 0.0
+    if pa.panel.arrangement is not None:
+        return float(pa.panel.arrangement.confidence)
+    return 0.85
+
+
+def _role_has_high_confidence(pa: _PanelAnalysis) -> bool:
+    role = pa.panel.semantic_role
+    conf = _panel_role_confidence(pa)
+    if role in ("other", "unknown", ""):
+        return False
+    if role.startswith("skirt_"):
+        return conf >= 0.45
+    return conf >= 0.55
+
+
+def _is_turned_fold_role(role_a: str, role_b: str) -> bool:
+    turned_roles = {"collar", "collar_stand", "cuff_left", "cuff_right", "waistband", "facing"}
+    return role_a in turned_roles or role_b in turned_roles
+
+
+def _neuro_symbolic_pair_prior(
+    pa: _PanelAnalysis,
+    pb: _PanelAnalysis,
+    tag_a: Optional[_TaggedEdge],
+    tag_b: Optional[_TaggedEdge],
+    *,
+    has_collar_stand: bool = False,
+    has_neck_attach: bool = False,
+    skirt_count: int = 0,
+    waistband_count: int = 0,
+) -> Tuple[float, Optional[bool]]:
+    """
+    Compute soft neuro-symbolic compatibility multiplier `(weight, semantic_match)`
+    between two intervals. Returns `(1.0, None)` when panel roles are unknown or
+    low-confidence so obfuscated-role garments rely purely on neural + geometry.
+    """
+    if not (_role_has_high_confidence(pa) and _role_has_high_confidence(pb)):
+        return (1.0, None)
+
+    ra = pa.panel.semantic_role
+    rb = pb.panel.semantic_role
+    era = tag_a.edge_role if tag_a is not None else ""
+    erb = tag_b.edge_role if tag_b is not None else ""
+
+    # Same-panel self-seams
+    if pa.panel.panel_id == pb.panel.panel_id:
+        if ra in ("sleeve_left", "sleeve_right"):
+            if {era, erb} == {"sleeve_underarm_left", "sleeve_underarm_right"}:
+                return (1.15, True)
+            return (0.02, False)
+        if ra in ("cuff_left", "cuff_right"):
+            if {era, erb} == {"cuff_end_left", "cuff_end_right"}:
+                return (1.15, True)
+            return (0.02, False)
+        if ra == "waistband":
+            if waistband_count == 1 and {era, erb} == {"waistband_end_left", "waistband_end_right"}:
+                return (1.15, True)
+            return (0.0, False)
+        if ra == "skirt_front" and skirt_count == 1:
+            if {era, erb} == {"side_left", "side_right"}:
+                return (1.15, True)
+            return (0.02, False)
+        return (0.0, False)
+
+    # Cross-panel impossible panel-role pairs
+    pair_roles = {ra, rb}
+    if pair_roles in ({"sleeve_left", "sleeve_right"}, {"cuff_left", "cuff_right"}):
+        return (0.02, False)
+    if pair_roles in ({"sleeve_left", "cuff_right"}, {"sleeve_right", "cuff_left"}):
+        return (0.02, False)
+    if pair_roles in (
+        {"pant_front_left", "pant_back_right"},
+        {"pant_front_right", "pant_back_left"},
+    ):
+        return (0.02, False)
+    if pair_roles in (
+        {"pant_front_left", "pant_front_right"},
+        {"pant_back_left", "pant_back_right"},
+    ):
+        if era == "crotch_rise" and erb == "crotch_rise":
+            return (1.15, True)
+        return (0.02, False)
+
+    bodice_roles = {"bodice_front", "bodice_back", "dress_front", "dress_back", "yoke_front", "yoke_back"}
+    skirt_roles = {"skirt_front", "skirt_back", "dress_skirt_front", "dress_skirt_back"}
+    pant_roles = {"pant_front_left", "pant_front_right", "pant_back_left", "pant_back_right"}
+    sleeve_roles = {"sleeve_left", "sleeve_right"}
+    cuff_roles = {"cuff_left", "cuff_right"}
+
+    if (ra in ("collar", "collar_stand") and rb in (skirt_roles | pant_roles | sleeve_roles | cuff_roles | {"waistband"})) or (
+        rb in ("collar", "collar_stand") and ra in (skirt_roles | pant_roles | sleeve_roles | cuff_roles | {"waistband"})
+    ):
+        return (0.02, False)
+
+    if (ra == "waistband" and rb in (bodice_roles | sleeve_roles | cuff_roles | {"collar", "collar_stand", "hood"})) or (
+        rb == "waistband" and ra in (bodice_roles | sleeve_roles | cuff_roles | {"collar", "collar_stand", "hood"})
+    ):
+        return (0.02, False)
+
+    if (ra in cuff_roles and rb in (bodice_roles | skirt_roles | pant_roles | {"collar", "collar_stand", "hood"})) or (
+        rb in cuff_roles and ra in (bodice_roles | skirt_roles | pant_roles | {"collar", "collar_stand", "hood"})
+    ):
+        return (0.02, False)
+
+    if ra == "waistband" and rb == "waistband":
+        if waistband_count >= 2 and {era, erb} <= {"waistband_end_left", "waistband_end_right"}:
+            return (1.15, True)
+        return (0.02, False)
+
+    # Canonical edge-role pairing rules (symmetric over (a, b) vs (b, a))
+    def _check_ordered(r1: str, er1: str, r2: str, er2: str) -> Optional[Tuple[float, Optional[bool]]]:
+        if er1 == "sleeve_cap":
+            if not er2.startswith("armhole_"):
+                return (0.02, False)
+            if r1 == "sleeve_left" and r2 in ("bodice_front", "dress_front"):
+                return (1.15, True) if er2 == "armhole_right" else (0.15, False)
+            if r1 == "sleeve_left" and r2 in ("bodice_back", "dress_back"):
+                return (1.15, True) if er2 == "armhole_left" else (0.15, False)
+            if r1 == "sleeve_right" and r2 in ("bodice_front", "dress_front"):
+                return (1.15, True) if er2 == "armhole_left" else (0.15, False)
+            if r1 == "sleeve_right" and r2 in ("bodice_back", "dress_back"):
+                return (1.15, True) if er2 == "armhole_right" else (0.15, False)
+            return (1.05, True)
+
+        if r1 in ("collar", "collar_stand") and er1 == "collar_attach":
+            if has_collar_stand and r1 == "collar":
+                return (1.15, True) if (r2 == "collar_stand" and er2 == "collar_outer") else (0.08, False)
+            return (1.15, True) if er2 == "neckline" else (0.02, False)
+
+        if r1 == "collar_stand" and er1 == "collar_outer":
+            return (1.15, True) if (r2 == "collar" and er2 == "collar_attach") else (0.05, False)
+
+        if r1 == "facing" and er1 == "collar_attach":
+            return (1.15, True) if er2 == "neckline" else (0.02, False)
+
+        if r1 == "hood" and er1 == "hood_neck":
+            return (1.15, True) if er2 == "neckline" else (0.02, False)
+
+        if r1 in cuff_roles and er1 == "cuff_attach":
+            expected_slv = "sleeve_left" if r1 == "cuff_left" else "sleeve_right"
+            if r2 == expected_slv and er2 == "sleeve_hem":
+                return (1.15, True)
+            return (0.02, False)
+
+        if r1 == "waistband" and er1 == "waistband_attach":
+            if r2 in (skirt_roles | pant_roles) and er2 == "waist":
+                return (1.15, True)
+            return (0.02, False)
+
+        if r1 in ("bodice_front", "bodice_back", "dress_front", "dress_back") and r2 in skirt_roles:
+            if er1 == "hem" and er2 == "waist":
+                if (r1.endswith("_front") and r2.endswith("_front")) or (r1.endswith("_back") and r2.endswith("_back")):
+                    return (1.20, True)
+                if (r1.endswith("_front") and r2.endswith("_back")) or (r1.endswith("_back") and r2.endswith("_front")):
+                    return (0.45, False)
+                return (1.15, True)
+            return (0.02, False)
+
+        if r1 in ("yoke_front", "yoke_back") and r2 in ("bodice_front", "bodice_back", "dress_front", "dress_back"):
+            if er1 == "hem" and er2 in ("neckline", "top"):
+                return (1.15, True)
+            return (0.02, False)
+
+        return None
+
+    res = _check_ordered(ra, era, rb, erb)
+    if res is not None:
+        return res
+    res = _check_ordered(rb, erb, ra, era)
+    if res is not None:
+        return res
+
+    # Symmetric bodice front <-> back (and lining front <-> back)
+    if (
+        (ra in ("bodice_front", "dress_front", "yoke_front") and rb in ("bodice_back", "dress_back", "yoke_back"))
+        or (rb in ("bodice_front", "dress_front", "yoke_front") and ra in ("bodice_back", "dress_back", "yoke_back"))
+        or (pair_roles == {"lining_front", "lining_back"})
+    ):
+        if {era, erb} == {"side_left", "side_right"}:
+            return (1.15, True)
+        if era in ("side_left", "side_right") and era == erb:
+            return (0.85, True)
+        if {era, erb} == {"shoulder_left", "shoulder_right"}:
+            return (1.15, True)
+        if era in ("shoulder_left", "shoulder_right") and era == erb:
+            return (0.85, True)
+        if era in ("neckline", "top") and erb in ("neckline", "top") and not has_neck_attach:
+            return (1.05, True)
+        return (0.02, False)
+
+    # Same-side pant front <-> pant back
+    for side_tag in ("left", "right"):
+        if pair_roles == {f"pant_front_{side_tag}", f"pant_back_{side_tag}"}:
+            if (era == "inseam" and erb == "inseam") or (era == "outseam" and erb == "outseam"):
+                return (1.15, True)
+            return (0.02, False)
+
+    # Skirt <-> skirt side seams
+    if ra in skirt_roles and rb in skirt_roles:
+        if {era, erb} == {"side_left", "side_right"}:
+            return (1.15, True)
+        if era in ("side_left", "side_right") and erb in ("side_left", "side_right"):
+            return (0.85, True)
+        return (0.02, False)
+
+    # Open hems / outer collar / waistband top edges stay unstitched
+    if "hem" in (era, erb) or "collar_outer" in (era, erb) or "waistband_top" in (era, erb) or "cuff_hem" in (era, erb):
+        return (0.05, False)
+
+    return (1.0, None)
+
+
 class SeamMatcher:
     """
     Semantic- and geometry-aware seam matcher producing both `SeamPair` entries
@@ -423,6 +666,8 @@ class SeamMatcher:
         context: AssemblyContext,
         *,
         clear_existing: bool = True,
+        neural_matcher: Optional["NeuralSeamMatcher"] = None,
+        seam_scorer_mode: str = "rules",
     ) -> List[SeamIntervalPair]:
         if clear_existing:
             assembly.seams.clear()
@@ -639,6 +884,23 @@ class SeamMatcher:
         # ------------------------------------------------------------------
         shell_list = [pa for pa in analyses.values() if not pa.is_lining]
         lining_list = [pa for pa in analyses.values() if pa.is_lining]
+
+        norm_mode = (seam_scorer_mode or "rules").strip().lower()
+        if neural_matcher is not None or norm_mode in ("onnx", "sinkhorn"):
+            return self._match_neuro_symbolic(
+                assembly=assembly,
+                context=context,
+                analyses=analyses,
+                shell_list=shell_list,
+                lining_list=lining_list,
+                used_intervals=used_intervals,
+                emit_pair=_emit_pair,
+                sub_chain_for_edge=_sub_chain_for_edge,
+                flat_fold=flat_fold,
+                turned_fold=turned_fold,
+                neural_matcher=neural_matcher,
+                seam_scorer_mode=norm_mode,
+            )
 
         # Helper to match standard front <-> back bodice / dress / lining panels
         def _match_front_back_group(
@@ -1021,6 +1283,640 @@ class SeamMatcher:
             bb_neck = [e for bb in bodice_backs for e in bb.tagged_edges if e.edge_role == "neckline" and not _is_edge_used(e)]
             for ea, eb, _ in _bipartite_match_edges(lb_neck, bb_neck, max_length_ratio_diff=0.35):
                 _emit_dp_match([ea.interval], [eb.interval], lb, analyses[eb.panel.panel_id], turned_fold, f"lining_shell_back_neck_{eb.panel.panel_id}", ["lining_back_shell_back_neck"])
+
+        assembly.validate()
+        context.validate()
+        return list(context.seam_intervals)
+
+    def _match_neuro_symbolic(
+        self,
+        *,
+        assembly: GarmentAssembly,
+        context: AssemblyContext,
+        analyses: Dict[str, _PanelAnalysis],
+        shell_list: Sequence[_PanelAnalysis],
+        lining_list: Sequence[_PanelAnalysis],
+        used_intervals: Set[Tuple[str, float, float]],
+        emit_pair: Callable[..., None],
+        sub_chain_for_edge: Callable[[_PanelAnalysis, _TaggedEdge], List[BoundaryInterval]],
+        flat_fold: FoldSpec,
+        turned_fold: FoldSpec,
+        neural_matcher: Optional["NeuralSeamMatcher"],
+        seam_scorer_mode: str,
+    ) -> List[SeamIntervalPair]:
+        from core_engine.ml.features_24d import extract_interval_features_24d
+        from core_engine.ml.neural_matcher import (
+            DEFAULT_DUSTBIN_ALPHA,
+            DEFAULT_MULTI_EDGE_THRESHOLD,
+            DEFAULT_PRIMARY_THRESHOLD,
+            NeuralSeamMatcher,
+            calibrate_seam_confidence,
+            symmetrize_probability_matrix,
+        )
+        from core_engine.ml.scorer import SinkhornGeometricScorer
+
+        if neural_matcher is None:
+            if seam_scorer_mode == "sinkhorn":
+                matcher = NeuralSeamMatcher(scorer=SinkhornGeometricScorer())
+            else:
+                matcher = NeuralSeamMatcher(fallback_to_sinkhorn=True)
+        else:
+            matcher = neural_matcher
+
+        used_spans_by_panel: Dict[str, List[Tuple[float, float]]] = {}
+        for pid, s0, s1 in used_intervals:
+            used_spans_by_panel.setdefault(pid, []).append((min(s0, s1), max(s0, s1)))
+
+        def _is_span_used(panel_id: str, start_p: float, end_p: float, *, wraps: bool = False) -> bool:
+            cand_spans = _interval_spans_01(start_p, end_p, wraps=wraps)
+            existing = used_spans_by_panel.get(panel_id, [])
+            if not existing:
+                return False
+            for c_lo, c_hi in cand_spans:
+                c_len = max(c_hi - c_lo, 1e-6)
+                for u_lo, u_hi in existing:
+                    ov = _spans_overlap(c_lo, c_hi, u_lo, u_hi)
+                    if ov > 0.008 or (ov / c_len) > 0.20:
+                        return True
+            return False
+
+        def _mark_span_used(iv: NormalizedInterval) -> None:
+            if iv.is_internal:
+                return
+            for lo, hi in _interval_spans_01(iv.start_param, iv.end_param, wraps=False):
+                used_spans_by_panel.setdefault(iv.panel_id, []).append((lo, hi))
+
+        def _emit_calibrated_dp(
+            chain_a: Sequence[BoundaryInterval],
+            chain_b: Sequence[BoundaryInterval],
+            pa: _PanelAnalysis,
+            pb: _PanelAnalysis,
+            fold: FoldSpec,
+            name: str,
+            raw_prob: float,
+            dustbin_slack: float,
+            evidence: List[str],
+            *,
+            self_seam: bool = False,
+            rescore_prob: Optional[float] = None,
+            semantic_match: Optional[bool] = None,
+            is_multi_edge: bool = False,
+            group_key: Optional[str] = None,
+        ) -> None:
+            dir_a = True
+            if self_seam:
+                dir_b = False
+            else:
+                dir_b = False if pa.contour.winding_sign == pb.contour.winding_sign else True
+
+            def _dp_pair_cost(sub_a: Sequence[BoundaryInterval], sub_b: Sequence[BoundaryInterval]) -> float:
+                fa = extract_interval_features_24d(pa.panel, context, sub_a)
+                fb = extract_interval_features_24d(pb.panel, context, sub_b)
+                if not fa or not fb:
+                    return 1.0
+                mat = matcher.scorer.score_pair_matrix(fa, fb)
+                p_val = float(np.mean(mat))
+                return -math.log(max(p_val, 1e-4))
+
+            dp_res = dp_match_intervals(
+                chain_a,
+                chain_b,
+                direction_a=dir_a,
+                direction_b=dir_b,
+                pair_cost_fn=_dp_pair_cost,
+                w_neural=0.45,
+            )
+            len_a = sum(iv.length_mm for iv in chain_a)
+            len_b = sum(iv.length_mm for iv in chain_b)
+            len_diff = abs(len_a - len_b) / max(len_a, len_b, 1.0)
+            conf = calibrate_seam_confidence(
+                raw_prob,
+                dustbin_slack=dustbin_slack,
+                rescore_prob=rescore_prob,
+                length_ratio_diff=len_diff,
+                semantic_match=semantic_match,
+                is_multi_edge=is_multi_edge,
+            )
+            eff_gk = group_key or (f"{name}_group" if len(dp_res) > 1 else None)
+            for iv_a, iv_b, _ in dp_res:
+                emit_pair(
+                    iv_a,
+                    iv_b,
+                    fold=fold,
+                    name=name,
+                    confidence=conf,
+                    evidence=evidence + [f"neural_prob:{raw_prob:.3f}", f"calibrated:{conf:.3f}"],
+                    seam_type="outline_outline",
+                    group_key=eff_gk,
+                )
+                _mark_span_used(iv_a)
+                _mark_span_used(iv_b)
+
+        def _process_partition(partition: Sequence[_PanelAnalysis], label: str) -> None:
+            if not partition:
+                return
+
+            has_collar_stand = any(pa.panel.semantic_role == "collar_stand" for pa in partition)
+            has_neck_attach = any(
+                pa.panel.semantic_role in ("collar", "collar_stand", "hood", "facing", "yoke_front", "yoke_back")
+                for pa in partition
+            )
+            skirt_count = sum(1 for pa in partition if pa.panel.semantic_role.startswith("skirt_"))
+            waistband_count = sum(1 for pa in partition if pa.panel.semantic_role == "waistband")
+
+            # Build masked non-dart outer boundary intervals & 24-D features per panel
+            nodes: List[Dict[str, Any]] = []
+            panel_slices: Dict[str, slice] = {}
+            panel_feats: Dict[str, List[Any]] = {}
+
+            for pa in partition:
+                non_dart_ivs = [
+                    iv for iv in pa.boundaries if not _interval_overlaps_dart(iv, pa.darts)
+                ]
+                tag_lookup: Dict[Tuple[float, float], _TaggedEdge] = {
+                    (round(t.interval.start_param, 5), round(t.interval.end_param, 5)): t
+                    for t in pa.tagged_edges
+                }
+                feats = extract_interval_features_24d(pa.panel, context, non_dart_ivs)
+                panel_feats[pa.panel.panel_id] = feats
+                s_idx = len(nodes)
+                for iv, feat in zip(non_dart_ivs, feats):
+                    tag = tag_lookup.get((round(iv.start_param, 5), round(iv.end_param, 5)))
+                    nodes.append(
+                        {
+                            "idx": len(nodes),
+                            "pa": pa,
+                            "iv": iv,
+                            "feat": feat,
+                            "tag": tag,
+                        }
+                    )
+                panel_slices[pa.panel.panel_id] = slice(s_idx, len(nodes))
+
+            m = len(nodes)
+            if m < 2:
+                return
+
+            p_raw = np.zeros((m, m), dtype=np.float64)
+            n_pan = len(partition)
+            for i in range(n_pan):
+                pa = partition[i]
+                fa = panel_feats[pa.panel.panel_id]
+                if not fa:
+                    continue
+                sa = panel_slices[pa.panel.panel_id]
+                for j in range(i, n_pan):
+                    pb = partition[j]
+                    fb = panel_feats[pb.panel.panel_id]
+                    if not fb:
+                        continue
+                    sb = panel_slices[pb.panel.panel_id]
+                    mat_ab = np.asarray(matcher.scorer.score_pair_matrix(fa, fb), dtype=np.float64)
+                    if i == j:
+                        np.fill_diagonal(mat_ab, 0.0)
+                        p_raw[sa, sb] = mat_ab
+                    else:
+                        mat_ba = np.asarray(matcher.scorer.score_pair_matrix(fb, fa), dtype=np.float64)
+                        p_raw[sa, sb] = mat_ab
+                        p_raw[sb, sa] = mat_ba
+
+            p_sym = symmetrize_probability_matrix(p_raw)
+            slack = np.maximum(0.0, 1.0 - np.sum(p_sym, axis=1))
+
+            p_guided = np.zeros_like(p_sym)
+            prior_mat = np.ones_like(p_sym)
+            sem_flag: Dict[Tuple[int, int], Optional[bool]] = {}
+
+            for u in range(m):
+                nu = nodes[u]
+                for v in range(u + 1, m):
+                    nv = nodes[v]
+                    w_prior, sem_ok = _neuro_symbolic_pair_prior(
+                        nu["pa"],
+                        nv["pa"],
+                        nu["tag"],
+                        nv["tag"],
+                        has_collar_stand=has_collar_stand,
+                        has_neck_attach=has_neck_attach,
+                        skirt_count=skirt_count,
+                        waistband_count=waistband_count,
+                    )
+                    prior_mat[u, v] = w_prior
+                    prior_mat[v, u] = w_prior
+                    sem_flag[(u, v)] = sem_ok
+                    sem_flag[(v, u)] = sem_ok
+                    val = min(1.0, float(p_sym[u, v]) * w_prior)
+                    p_guided[u, v] = val
+                    p_guided[v, u] = val
+
+            def _node_unused(idx: int) -> bool:
+                nd = nodes[idx]
+                iv = nd["iv"]
+                return not _is_span_used(
+                    nd["pa"].panel.panel_id,
+                    iv.start_param,
+                    iv.end_param,
+                    wraps=iv.wraps_origin,
+                )
+
+            def _sub_chain_or_iv(nd: Dict[str, Any]) -> List[BoundaryInterval]:
+                if nd["tag"] is not None:
+                    return sub_chain_for_edge(nd["pa"], nd["tag"])
+                return [nd["iv"]]
+
+            # Phase A: Tubular Intra-Panel Self-Seams (sleeves, cuffs, single waistband, lone wrap skirt)
+            tubular_roles = {"sleeve_left", "sleeve_right", "cuff_left", "cuff_right"}
+            self_cands: List[Tuple[float, int, int]] = []
+            for u in range(m):
+                pa = nodes[u]["pa"]
+                role = pa.panel.semantic_role
+                is_tubular = (
+                    (role in tubular_roles)
+                    or (role == "waistband" and waistband_count == 1)
+                    or (role == "skirt_front" and skirt_count == 1)
+                )
+                if not is_tubular:
+                    continue
+                for v in range(u + 1, m):
+                    if nodes[v]["pa"].panel.panel_id != pa.panel.panel_id:
+                        continue
+                    score = float(p_guided[u, v])
+                    if score < DEFAULT_PRIMARY_THRESHOLD:
+                        continue
+                    lu = nodes[u]["iv"].length_mm
+                    lv = nodes[v]["iv"].length_mm
+                    if abs(lu - lv) / max(lu, lv, 1.0) > 0.35:
+                        continue
+                    self_cands.append((score, u, v))
+            self_cands.sort(key=lambda item: item[0], reverse=True)
+            for score, u, v in self_cands:
+                if not (_node_unused(u) and _node_unused(v)):
+                    continue
+                pa = nodes[u]["pa"]
+                iva, ivb = nodes[u]["iv"], nodes[v]["iv"]
+                _emit_calibrated_dp(
+                    [iva],
+                    [ivb],
+                    pa,
+                    pa,
+                    flat_fold,
+                    f"{pa.panel.panel_id}_self_{label}",
+                    raw_prob=float(p_sym[u, v]),
+                    dustbin_slack=float(max(slack[u], slack[v])),
+                    evidence=[f"neuro_symbolic_self_{pa.panel.semantic_role}"],
+                    self_seam=True,
+                    semantic_match=sem_flag.get((u, v)),
+                )
+
+            # Phase B: Eq. 6 Composite 1:N / M:N Unsplit Chains
+            # Order candidate composite anchor edges (longer unsplit edges first)
+            anchor_order = sorted(
+                range(m),
+                key=lambda idx: (
+                    1 if nodes[idx]["pa"].panel.semantic_role in ("waistband", "collar", "collar_stand", "sleeve_left", "sleeve_right", "facing") else 0,
+                    float(nodes[idx]["iv"].length_mm),
+                ),
+                reverse=True,
+            )
+            for u in anchor_order:
+                if not _node_unused(u):
+                    continue
+                nu = nodes[u]
+                pa = nu["pa"]
+                iv_u = nu["iv"]
+                len_u = iv_u.length_mm
+                if len_u <= 1e-3:
+                    continue
+
+                # Eligible unused cross-panel targets
+                cands_v: List[int] = []
+                for v in range(m):
+                    if not _node_unused(v):
+                        continue
+                    nv = nodes[v]
+                    if nv["pa"].panel.panel_id == pa.panel.panel_id:
+                        continue
+                    if prior_mat[u, v] < 0.45:
+                        continue
+                    len_v = nv["iv"].length_mm
+                    if len_v >= 0.90 * len_u:
+                        continue
+                    if (
+                        float(p_guided[u, v]) >= DEFAULT_MULTI_EDGE_THRESHOLD
+                        or float(p_guided[u, v]) >= 0.12
+                        or prior_mat[u, v] >= 1.05
+                    ):
+                        cands_v.append(v)
+
+                if len(cands_v) < 2:
+                    continue
+
+                # Check if an exact 1:1 match already fits len_u strictly better
+                best_single_diff = 1.0
+                for v_other in range(m):
+                    if not _node_unused(v_other):
+                        continue
+                    if nodes[v_other]["pa"].panel.panel_id == pa.panel.panel_id:
+                        continue
+                    if prior_mat[u, v_other] < 0.45:
+                        continue
+                    if float(p_guided[u, v_other]) >= DEFAULT_PRIMARY_THRESHOLD:
+                        lv_o = nodes[v_other]["iv"].length_mm
+                        d_o = abs(lv_o - len_u) / max(len_u, lv_o, 1.0)
+                        best_single_diff = min(best_single_diff, d_o)
+
+                cands_v.sort(key=lambda v_i: float(p_guided[u, v_i]), reverse=True)
+                pool = cands_v[:8]
+                best_comb: Optional[Tuple[int, ...]] = None
+                best_obj = -float("inf")
+                best_sum_diff = 1.0
+
+                for k_sz in range(2, min(4, len(pool)) + 1):
+                    for comb in itertools.combinations(pool, k_sz):
+                        sum_v = sum(nodes[v_i]["iv"].length_mm for v_i in comb)
+                        sum_diff = abs(sum_v - len_u) / max(len_u, sum_v, 1.0)
+                        if sum_diff > 0.35:
+                            continue
+                        if best_single_diff <= 0.18 and sum_diff + 0.08 >= best_single_diff:
+                            continue
+                        mean_score = sum(float(p_guided[u, v_i]) for v_i in comb) / float(k_sz)
+                        distinct_panels = len({nodes[v_i]["pa"].panel.panel_id for v_i in comb})
+                        obj = mean_score + 0.15 * (distinct_panels / float(k_sz)) - 0.85 * sum_diff
+                        if obj > best_obj:
+                            best_obj = obj
+                            best_comb = comb
+                            best_sum_diff = sum_diff
+
+                if best_comb is None:
+                    continue
+
+                target_ivs = [nodes[v_i]["iv"] for v_i in best_comb]
+                target_nodes_by_id = {id(nodes[v_i]["iv"]): v_i for v_i in best_comb}
+                pa_non_dart = [
+                    iv for iv in pa.boundaries if not _interval_overlaps_dart(iv, pa.darts)
+                ]
+                pa_base_feats = panel_feats[pa.panel.panel_id]
+                u_local_pos = next(
+                    (
+                        idx_iv
+                        for idx_iv, iv_item in enumerate(pa_non_dart)
+                        if round(iv_item.start_param, 5) == round(iv_u.start_param, 5)
+                        and round(iv_item.end_param, 5) == round(iv_u.end_param, 5)
+                    ),
+                    None,
+                )
+
+                def _score_with_full_panel_context(
+                    split_ivs: Sequence[BoundaryInterval],
+                    v_idx: int,
+                ) -> List[float]:
+                    pb = nodes[v_idx]["pa"]
+                    fa_sub = extract_interval_features_24d(pa.panel, context, split_ivs)
+                    if not fa_sub:
+                        return [0.0] * len(split_ivs)
+                    if u_local_pos is not None and len(pa_base_feats) > 1:
+                        full_fa = (
+                            pa_base_feats[:u_local_pos]
+                            + fa_sub
+                            + pa_base_feats[u_local_pos + 1 :]
+                        )
+                        sub_slice = slice(u_local_pos, u_local_pos + len(fa_sub))
+                    else:
+                        full_fa = fa_sub
+                        sub_slice = slice(0, len(fa_sub))
+                    pb_feats = panel_feats[pb.panel.panel_id]
+                    b_local_pos = v_idx - panel_slices[pb.panel.panel_id].start
+                    mat_full = np.asarray(
+                        matcher.scorer.score_pair_matrix(full_fa, pb_feats),
+                        dtype=np.float64,
+                    )
+                    return [float(mat_full[r, b_local_pos]) for r in range(sub_slice.start, sub_slice.stop)]
+
+                def _pair_score_iv(sub_iv: BoundaryInterval, tgt_iv: BoundaryInterval) -> float:
+                    v_idx = target_nodes_by_id[id(tgt_iv)]
+                    scores = _score_with_full_panel_context([sub_iv], v_idx)
+                    return float(scores[0]) * float(prior_mat[u, v_idx])
+
+                sub_ivs, ordered_tgts = predict_neural_split_assignment(
+                    iv_u,
+                    target_ivs,
+                    pa.contour,
+                    pa.anchors,
+                    pair_score_fn=_pair_score_iv,
+                )
+                ordered_v_indices = [target_nodes_by_id[id(t_iv)] for t_iv in ordered_tgts]
+
+                # Re-score split sub-intervals against ordered targets with full panel context
+                rescore_cols = [
+                    _score_with_full_panel_context(sub_ivs, v_idx)
+                    for v_idx in ordered_v_indices
+                ]
+                rescore_mat = np.asarray(rescore_cols, dtype=np.float64).T  # (len(sub_ivs), K)
+
+                # Align sub_ivs with ordered_tgts (note len(sub_ivs) may be len(ordered_tgts)+1 if wrap split at 1.0/0.0)
+                if len(sub_ivs) == len(ordered_v_indices):
+                    # Optimal 1:1 pairing between split sub-intervals and targets (handles opposing traversal)
+                    row_ind, col_ind = linear_sum_assignment(1.0 - rescore_mat)
+                    rescore_diag = [float(rescore_mat[r, c]) for r, c in zip(row_ind, col_ind)]
+                    mean_rescore = sum(rescore_diag) / float(len(rescore_diag))
+                    all_eq6 = all(float(p_guided[u, v_idx]) >= DEFAULT_MULTI_EDGE_THRESHOLD for v_idx in ordered_v_indices)
+                    if not all_eq6 and mean_rescore < DEFAULT_PRIMARY_THRESHOLD:
+                        continue
+
+                    gk = f"{pa.panel.panel_id}_1n_{label}_{u}"
+                    for k_idx, (r_idx, c_idx) in enumerate(zip(row_ind, col_ind)):
+                        sub_iv = sub_ivs[r_idx]
+                        v_idx = ordered_v_indices[c_idx]
+                        nv = nodes[v_idx]
+                        pb = nv["pa"]
+                        fold = turned_fold if _is_turned_fold_role(pa.panel.semantic_role, pb.panel.semantic_role) else flat_fold
+                        _emit_calibrated_dp(
+                            [sub_iv],
+                            _sub_chain_or_iv(nv),
+                            pa,
+                            pb,
+                            fold,
+                            f"{pa.panel.panel_id}_1n_{pb.panel.panel_id}",
+                            raw_prob=float(p_sym[u, v_idx]),
+                            dustbin_slack=float(max(slack[u], slack[v_idx])),
+                            evidence=["eq6_composite_1n_split"],
+                            rescore_prob=rescore_diag[k_idx],
+                            semantic_match=sem_flag.get((u, v_idx)),
+                            is_multi_edge=True,
+                            group_key=gk,
+                        )
+                else:
+                    # Wrap-around split produced > K non-wrapping pieces; align whole chain via DP
+                    mean_rescore = float(np.mean(np.max(rescore_mat, axis=1))) if rescore_mat.size else 0.0
+                    all_eq6 = all(float(p_guided[u, v_idx]) >= DEFAULT_MULTI_EDGE_THRESHOLD for v_idx in ordered_v_indices)
+                    if not all_eq6 and mean_rescore < DEFAULT_PRIMARY_THRESHOLD:
+                        continue
+                    gk = f"{pa.panel.panel_id}_1n_{label}_{u}"
+                    first_pb = nodes[ordered_v_indices[0]]["pa"]
+                    fold = turned_fold if _is_turned_fold_role(pa.panel.semantic_role, first_pb.panel.semantic_role) else flat_fold
+                    # Partition sub_ivs greedily by target length against ordered_v_indices
+                    iv_cursor = 0
+                    for k_idx, v_idx in enumerate(ordered_v_indices):
+                        nv = nodes[v_idx]
+                        pb = nv["pa"]
+                        tgt_len = nv["iv"].length_mm
+                        chunk: List[BoundaryInterval] = []
+                        acc_l = 0.0
+                        rem_targets = len(ordered_v_indices) - k_idx - 1
+                        while iv_cursor < len(sub_ivs) - rem_targets:
+                            chunk.append(sub_ivs[iv_cursor])
+                            acc_l += sub_ivs[iv_cursor].length_mm
+                            iv_cursor += 1
+                            if acc_l >= tgt_len * 0.85:
+                                break
+                        if not chunk:
+                            continue
+                        _emit_calibrated_dp(
+                            chunk,
+                            _sub_chain_or_iv(nv),
+                            pa,
+                            pb,
+                            fold,
+                            f"{pa.panel.panel_id}_1n_{pb.panel.panel_id}",
+                            raw_prob=float(p_sym[u, v_idx]),
+                            dustbin_slack=float(max(slack[u], slack[v_idx])),
+                            evidence=["eq6_composite_wrap_1n_split"],
+                            rescore_prob=mean_rescore,
+                            semantic_match=sem_flag.get((u, v_idx)),
+                            is_multi_edge=True,
+                            group_key=gk,
+                        )
+
+            # Phase C: Remaining 1:1 Cross-Panel Matches guided by P_guided + DP
+            cands_11: List[Tuple[float, int, int]] = []
+            for u in range(m):
+                if not _node_unused(u):
+                    continue
+                nu = nodes[u]
+                for v in range(u + 1, m):
+                    if not _node_unused(v):
+                        continue
+                    nv = nodes[v]
+                    if nu["pa"].panel.panel_id == nv["pa"].panel.panel_id:
+                        continue
+                    if prior_mat[u, v] < 0.25:
+                        continue
+                    g_score = float(p_guided[u, v])
+                    gate = max(DEFAULT_PRIMARY_THRESHOLD, DEFAULT_DUSTBIN_ALPHA * float(min(slack[u], slack[v])))
+                    if g_score < gate:
+                        continue
+                    lu, lv = nu["iv"].length_mm, nv["iv"].length_mm
+                    len_diff = abs(lu - lv) / max(lu, lv, 1.0)
+                    max_diff = 0.55 if sem_flag.get((u, v)) is True else 0.45
+                    if len_diff > max_diff:
+                        continue
+                    rank_score = g_score - 0.20 * len_diff
+                    cands_11.append((rank_score, u, v))
+
+            cands_11.sort(key=lambda item: item[0], reverse=True)
+            for _rank, u, v in cands_11:
+                if not (_node_unused(u) and _node_unused(v)):
+                    continue
+                nu, nv = nodes[u], nodes[v]
+                pa, pb = nu["pa"], nv["pa"]
+                fold = turned_fold if _is_turned_fold_role(pa.panel.semantic_role, pb.panel.semantic_role) else flat_fold
+                _emit_calibrated_dp(
+                    _sub_chain_or_iv(nu),
+                    _sub_chain_or_iv(nv),
+                    pa,
+                    pb,
+                    fold,
+                    f"neuro_{pa.panel.panel_id}_{pb.panel.panel_id}",
+                    raw_prob=float(p_sym[u, v]),
+                    dustbin_slack=float(max(slack[u], slack[v])),
+                    evidence=[f"neuro_symbolic_{label}"],
+                    semantic_match=sem_flag.get((u, v)),
+                )
+
+            # Phase D: Obfuscated-Role Fallback Self-Seams (when roles are unknown/other)
+            fallback_self: List[Tuple[float, int, int]] = []
+            for u in range(m):
+                if not _node_unused(u):
+                    continue
+                pa = nodes[u]["pa"]
+                if _role_has_high_confidence(pa):
+                    continue
+                if pa.panel.semantic_role == "waistband" and waistband_count >= 2:
+                    continue
+                for v in range(u + 1, m):
+                    if not _node_unused(v):
+                        continue
+                    if nodes[v]["pa"].panel.panel_id != pa.panel.panel_id:
+                        continue
+                    if float(p_sym[u, v]) < 0.60:
+                        continue
+                    lu, lv = nodes[u]["iv"].length_mm, nodes[v]["iv"].length_mm
+                    if abs(lu - lv) / max(lu, lv, 1.0) > 0.25:
+                        continue
+                    fallback_self.append((float(p_sym[u, v]), u, v))
+            fallback_self.sort(key=lambda item: item[0], reverse=True)
+            for score, u, v in fallback_self:
+                if not (_node_unused(u) and _node_unused(v)):
+                    continue
+                pa = nodes[u]["pa"]
+                _emit_calibrated_dp(
+                    [nodes[u]["iv"]],
+                    [nodes[v]["iv"]],
+                    pa,
+                    pa,
+                    flat_fold,
+                    f"{pa.panel.panel_id}_self_fallback",
+                    raw_prob=score,
+                    dustbin_slack=float(max(slack[u], slack[v])),
+                    evidence=["neuro_symbolic_self_fallback"],
+                    self_seam=True,
+                )
+
+        # Run independently on shell and lining partitions (strict isolation)
+        _process_partition(shell_list, "shell")
+        _process_partition(lining_list, "lining")
+
+        # Designated same-side neckline lining-to-shell facing attachment ONLY
+        bodice_fronts = [pa for pa in shell_list if pa.panel.semantic_role in ("bodice_front", "dress_front")]
+        bodice_backs = [pa for pa in shell_list if pa.panel.semantic_role in ("bodice_back", "dress_back")]
+        lin_fronts = [pa for pa in lining_list if pa.panel.semantic_role == "lining_front"]
+        lin_backs = [pa for pa in lining_list if pa.panel.semantic_role == "lining_back"]
+
+        for lin_group, sh_group, side_lbl in (
+            (lin_fronts, bodice_fronts, "front"),
+            (lin_backs, bodice_backs, "back"),
+        ):
+            for lp in lin_group:
+                l_neck = [
+                    e
+                    for e in lp.tagged_edges
+                    if e.edge_role == "neckline"
+                    and not _is_span_used(lp.panel.panel_id, e.interval.start_param, e.interval.end_param, wraps=e.interval.wraps_origin)
+                ]
+                s_neck = [
+                    e
+                    for sp in sh_group
+                    for e in sp.tagged_edges
+                    if e.edge_role == "neckline"
+                    and not _is_span_used(sp.panel.panel_id, e.interval.start_param, e.interval.end_param, wraps=e.interval.wraps_origin)
+                ]
+                for ea, eb, _ in _bipartite_match_edges(l_neck, s_neck, max_length_ratio_diff=0.35):
+                    pb = analyses[eb.panel.panel_id]
+                    fa = extract_interval_features_24d(lp.panel, context, [ea.interval])
+                    fb = extract_interval_features_24d(pb.panel, context, [eb.interval])
+                    raw_p = float(matcher.scorer.score_pair_matrix(fa, fb)[0, 0]) if (fa and fb) else 0.70
+                    _emit_calibrated_dp(
+                        [ea.interval],
+                        [eb.interval],
+                        lp,
+                        pb,
+                        turned_fold,
+                        f"lining_shell_{side_lbl}_neck_{pb.panel.panel_id}",
+                        raw_prob=raw_p,
+                        dustbin_slack=0.15,
+                        evidence=[f"lining_{side_lbl}_shell_{side_lbl}_neck"],
+                        semantic_match=True,
+                    )
 
         assembly.validate()
         context.validate()

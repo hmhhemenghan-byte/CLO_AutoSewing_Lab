@@ -21,6 +21,21 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import uuid
 
 from core_engine.adapters import CLO3DAdapter
+from core_engine.config import (
+    VALID_MODES,
+    VALID_SEAM_SCORERS,
+    VALID_VLM_PROVIDERS,
+    AutosewConfig,
+    MUTABLE_WEB_CONFIG_KEYS,
+    apply_config_updates,
+    get_repo_root,
+    load_config,
+    ollama_env_context,
+    resolve_config_path,
+    resolve_feedback_path,
+    resolve_mode_settings,
+    save_config,
+)
 from core_engine.geometry.curves import build_panel_contour, sample_curve_span
 from core_engine.ir import (
     VALID_GARMENT_CATEGORIES,
@@ -36,7 +51,7 @@ from core_engine.ir import (
     SeamIntervalPair,
 )
 from core_engine.ml import FeedbackRecord, FeedbackStore
-from core_engine.physics import AvatarProxy, audit_assembly_physics
+from core_engine.physics import AvatarProxy, audit_assembly_physics, auto_repair_assembly
 from core_engine.pipeline import run_auto_sewing_pipeline
 from core_engine.semantics import (
     AvatarPointInfo,
@@ -47,7 +62,9 @@ from core_engine.semantics import (
 
 ALLOWED_PATTERN_EXTENSIONS: Tuple[str, ...] = (".json", ".dxf", ".svg", ".pdf", ".ai")
 ALLOWED_CATEGORIES: Tuple[str, ...] = ("auto",) + VALID_GARMENT_CATEGORIES
-ALLOWED_VLM_PROVIDERS: Tuple[str, ...] = ("rules", "mock", "openai", "gemini")
+ALLOWED_VLM_PROVIDERS: Tuple[str, ...] = VALID_VLM_PROVIDERS
+ALLOWED_SEAM_SCORERS: Tuple[str, ...] = VALID_SEAM_SCORERS
+ALLOWED_MODES: Tuple[str, ...] = VALID_MODES
 MAX_UPLOAD_BYTES: int = 25 * 1024 * 1024  # 25 MiB
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -504,6 +521,11 @@ class WorkbenchSession:
     garment_assembly_dict: Dict[str, Any]
     report: Dict[str, Any]
     view: Dict[str, Any]
+    seam_scorer: str = "rules"
+    neural: bool = False
+    auto_repair: bool = True
+    mode: str = "rules"
+    feedback_count: int = 0
     initial_assembly: Optional[GarmentAssembly] = None
     initial_context: Optional[AssemblyContext] = None
     created_at: str = field(default_factory=_utc_now_iso)
@@ -519,7 +541,13 @@ class WorkbenchSession:
             "export_filename": f"{_safe_export_stem(self.source_name)}_autosew_pattern.json",
             "category": self.assembly.metadata.garment_category,
             "requested_category": self.category,
+            "mode": self.mode,
             "vlm_provider": self.vlm_provider,
+            "seam_scorer": self.seam_scorer,
+            "neural": bool(self.neural),
+            "auto_repair": bool(self.auto_repair),
+            "neural_models_used": dict(self.report.get("neural_models_used") or {}),
+            "feedback_count": int(self.feedback_count),
             "lossless_mode": self.context.raw_clo_pattern_json is not None,
             "source_format": self.assembly.metadata.source_format,
             "revision": self.revision,
@@ -540,9 +568,16 @@ class WorkbenchSession:
         }
 
 
+def _resolve_repo_relative_path(raw_path: Union[str, Path], repo_root: Path) -> Path:
+    p = Path(raw_path).expanduser()
+    if not p.is_absolute():
+        return (repo_root / p).resolve()
+    return p.resolve()
+
+
 class SessionStore:
     """
-    Thread-safe in-memory + disk-backed session store for Phase 3 web workbench.
+    Thread-safe in-memory + disk-backed session store for Phase 3/5 web workbench.
     """
 
     def __init__(
@@ -550,19 +585,48 @@ class SessionStore:
         storage_dir: Optional[Union[str, Path]] = None,
         arrangement_list_path: Optional[Union[str, Path]] = None,
         feedback_store: Optional[FeedbackStore] = None,
+        feedback_jsonl_path: Optional[Union[str, Path]] = None,
+        config_path: Optional[Union[str, Path]] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._sessions: Dict[str, WorkbenchSession] = {}
+        self._repo_root: Path = get_repo_root()
         self.arrangement_list_path: Optional[Path] = (
-            Path(arrangement_list_path) if arrangement_list_path is not None else None
+            _resolve_repo_relative_path(arrangement_list_path, self._repo_root)
+            if arrangement_list_path is not None
+            else None
         )
-        self.feedback_store: Optional[FeedbackStore] = feedback_store
         self.storage_dir: Path = (
-            Path(storage_dir)
+            Path(storage_dir).resolve()
             if storage_dir is not None
             else Path(tempfile.gettempdir()) / "clo_autosew_web_ui_sessions"
         )
         self.storage_dir.mkdir(parents=True, exist_ok=True)
+        self._custom_storage_dir: bool = storage_dir is not None
+
+        if config_path is not None:
+            resolved_cfg = _resolve_repo_relative_path(config_path, self._repo_root)
+            self.config_path: Path = resolve_config_path(resolved_cfg, repo_root=self._repo_root)
+            self._explicit_config_path: bool = True
+        else:
+            self.config_path = resolve_config_path(None, repo_root=self._repo_root)
+            self._explicit_config_path = False
+
+        if feedback_store is not None:
+            self.feedback_store: Optional[FeedbackStore] = feedback_store
+            self.feedback_jsonl_path: Path = Path(feedback_store.jsonl_path)
+        elif feedback_jsonl_path is not None:
+            fb_p = _resolve_repo_relative_path(feedback_jsonl_path, self._repo_root)
+            self.feedback_jsonl_path = fb_p
+            self.feedback_store = FeedbackStore(fb_p)
+        elif self._custom_storage_dir:
+            fb_p = (self.storage_dir / "feedback" / "corrections.jsonl").resolve()
+            self.feedback_jsonl_path = fb_p
+            self.feedback_store = FeedbackStore(fb_p)
+        else:
+            fb_p = resolve_feedback_path(self.config_path, repo_root=self._repo_root)
+            self.feedback_jsonl_path = fb_p
+            self.feedback_store = FeedbackStore(fb_p)
 
         self._avatar_points: Dict[str, AvatarPointInfo] = load_avatar_arrangement_points(
             self.arrangement_list_path
@@ -572,6 +636,46 @@ class SessionStore:
         roles = sorted(set(role_priors.keys()) | {"unknown"})
         self._available_roles: Tuple[str, ...] = tuple(roles)
         self._adapter = CLO3DAdapter()
+
+    def get_feedback_count(self) -> int:
+        """Return total number of records currently stored in `self.feedback_store`."""
+        store = self.feedback_store
+        if store is None or not store.jsonl_path.is_file():
+            return 0
+        return len(store.load_records())
+
+    def _effective_config_read_path(self) -> Path:
+        if not self._explicit_config_path and self._custom_storage_dir:
+            local_cfg = self.storage_dir / "autosew_config.json"
+            if local_cfg.is_file():
+                return local_cfg
+        return self.config_path
+
+    def _effective_config_write_path(self) -> Path:
+        if not self._explicit_config_path and self._custom_storage_dir:
+            return self.storage_dir / "autosew_config.json"
+        return self.config_path
+
+    def get_config(self) -> AutosewConfig:
+        """Read and validate the active `AutosewConfig`."""
+        with self._lock:
+            return load_config(self._effective_config_read_path(), repo_root=self._repo_root)
+
+    def save_config_updates(self, updates: Mapping[str, Any]) -> AutosewConfig:
+        """Validate, mode-sync, and atomically persist web UI config updates."""
+        with self._lock:
+            current = load_config(self._effective_config_read_path(), repo_root=self._repo_root)
+            updated = apply_config_updates(
+                current,
+                updates,
+                allowed_keys=set(MUTABLE_WEB_CONFIG_KEYS),
+            )
+            save_config(
+                updated,
+                config_path=self._effective_config_write_path(),
+                repo_root=self._repo_root,
+            )
+            return updated
 
     def get_arrangement_points(self) -> List[Dict[str, Any]]:
         """Return metadata for all 110 verified CLO avatar arrangement points."""
@@ -610,7 +714,11 @@ class SessionStore:
             "source_name": session.source_name,
             "source_path": session.source_path,
             "category": session.category,
+            "mode": session.mode,
             "vlm_provider": session.vlm_provider,
+            "seam_scorer": session.seam_scorer,
+            "neural": session.neural,
+            "auto_repair": session.auto_repair,
             "created_at": session.created_at,
             "updated_at": session.updated_at,
             "revision": session.revision,
@@ -678,25 +786,55 @@ class SessionStore:
         session.updated_at = _utc_now_iso()
         session.revision += 1
 
-    def _validate_pipeline_options(self, category: str, vlm_provider: str) -> Tuple[str, str]:
+    def _validate_pipeline_options(
+        self,
+        category: str,
+        vlm_provider: Optional[str] = None,
+        *,
+        seam_scorer: Optional[str] = None,
+        neural: Optional[bool] = None,
+        auto_repair: Optional[bool] = True,
+        mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not isinstance(category, str):
+            raise ValueError("category must be a string")
         cat = (category or "auto").strip().lower()
         if cat not in ALLOWED_CATEGORIES:
             raise ValueError(
                 f"Invalid category {category!r}; allowed: {ALLOWED_CATEGORIES}"
             )
-        prov = (vlm_provider or "rules").strip().lower()
-        if prov not in ALLOWED_VLM_PROVIDERS:
-            raise ValueError(
-                f"Invalid vlm_provider {vlm_provider!r}; allowed: {ALLOWED_VLM_PROVIDERS}"
-            )
-        return cat, prov
+        if auto_repair is None:
+            resolved_repair = True
+        elif isinstance(auto_repair, bool):
+            resolved_repair = auto_repair
+        else:
+            raise ValueError(f"auto_repair must be a boolean, got {type(auto_repair).__name__}")
+
+        resolved_mode_opts = resolve_mode_settings(
+            mode=mode,
+            vlm_provider=vlm_provider,
+            seam_scorer=seam_scorer,
+            neural=neural,
+        )
+        return {
+            "category": cat,
+            "mode": resolved_mode_opts["mode"],
+            "vlm_provider": resolved_mode_opts["vlm_provider"],
+            "seam_scorer": resolved_mode_opts["seam_scorer"],
+            "neural": bool(resolved_mode_opts["neural"]),
+            "auto_repair": resolved_repair,
+        }
 
     def create_from_file(
         self,
         file_path: Union[str, Path],
         category: str = "auto",
-        vlm_provider: str = "rules",
+        vlm_provider: Optional[str] = None,
         *,
+        seam_scorer: Optional[str] = None,
+        neural: Optional[bool] = None,
+        auto_repair: Optional[bool] = True,
+        mode: Optional[str] = None,
         source_name: Optional[str] = None,
         session_id: Optional[str] = None,
     ) -> WorkbenchSession:
@@ -720,18 +858,29 @@ class SessionStore:
                 f"Pattern file exceeds maximum size limit ({MAX_UPLOAD_BYTES} bytes)"
             )
 
-        cat, prov = self._validate_pipeline_options(category, vlm_provider)
+        opts = self._validate_pipeline_options(
+            category,
+            vlm_provider,
+            seam_scorer=seam_scorer,
+            neural=neural,
+            auto_repair=auto_repair,
+            mode=mode,
+        )
         sid = session_id or uuid.uuid4().hex[:12]
         self._validate_session_id(sid)
 
-        pipe = run_auto_sewing_pipeline(
-            src,
-            output_dir=None,
-            garment_category=cat,
-            vlm_provider=prov,
-            arrangement_list_path=self.arrangement_list_path,
-            render_diagnostic=False,
-        )
+        cfg = self.get_config()
+        with ollama_env_context(cfg, enabled=(opts["vlm_provider"] == "ollama")):
+            pipe = run_auto_sewing_pipeline(
+                src,
+                output_dir=None,
+                garment_category=opts["category"],
+                vlm_provider=opts["vlm_provider"],
+                seam_scorer=opts["seam_scorer"],
+                arrangement_list_path=self.arrangement_list_path,
+                render_diagnostic=False,
+                auto_repair=opts["auto_repair"],
+            )
 
         view = _build_interactive_view(
             pipe.assembly, pipe.context, pipe.report, self._available_roles
@@ -740,8 +889,13 @@ class SessionStore:
             session_id=sid,
             source_name=source_name or src.name,
             source_path=str(src.resolve()),
-            category=cat,
-            vlm_provider=prov,
+            category=opts["category"],
+            mode=opts["mode"],
+            vlm_provider=opts["vlm_provider"],
+            seam_scorer=opts["seam_scorer"],
+            neural=opts["neural"],
+            auto_repair=opts["auto_repair"],
+            feedback_count=self.get_feedback_count(),
             assembly=pipe.assembly,
             context=pipe.context,
             clo_json=pipe.clo_pattern_json,
@@ -762,7 +916,12 @@ class SessionStore:
         filename: str,
         raw_bytes: bytes,
         category: str = "auto",
-        vlm_provider: str = "rules",
+        vlm_provider: Optional[str] = None,
+        *,
+        seam_scorer: Optional[str] = None,
+        neural: Optional[bool] = None,
+        auto_repair: Optional[bool] = True,
+        mode: Optional[str] = None,
     ) -> WorkbenchSession:
         """
         Save uploaded pattern bytes safely into the session workspace and run pipeline.
@@ -775,7 +934,14 @@ class SessionStore:
                 f"Uploaded file exceeds maximum size limit ({MAX_UPLOAD_BYTES} bytes)"
             )
 
-        self._validate_pipeline_options(category, vlm_provider)
+        self._validate_pipeline_options(
+            category,
+            vlm_provider,
+            seam_scorer=seam_scorer,
+            neural=neural,
+            auto_repair=auto_repair,
+            mode=mode,
+        )
         sid = uuid.uuid4().hex[:12]
         upload_dir = self._session_dir(sid) / "uploads"
         upload_dir.mkdir(parents=True, exist_ok=True)
@@ -787,6 +953,10 @@ class SessionStore:
                 dest,
                 category=category,
                 vlm_provider=vlm_provider,
+                seam_scorer=seam_scorer,
+                neural=neural,
+                auto_repair=auto_repair,
+                mode=mode,
                 source_name=safe_name,
                 session_id=sid,
             )
@@ -805,6 +975,7 @@ class SessionStore:
             session = self._sessions.get(sid)
             if session is None:
                 raise SessionNotFoundError(f"Unknown session_id: {sid!r}")
+            session.feedback_count = self.get_feedback_count()
             return session
 
     def list_sessions(self) -> List[Dict[str, Any]]:
@@ -966,6 +1137,7 @@ class SessionStore:
                 session.assembly.validate()
                 session.context.validate()
                 self._refresh_report_and_view(session)
+                session.feedback_count = self.get_feedback_count()
                 session.history.append(
                     {
                         "timestamp": session.updated_at,
@@ -1121,6 +1293,7 @@ class SessionStore:
                 session.assembly.validate()
                 session.context.validate()
                 self._refresh_report_and_view(session)
+                session.feedback_count = self.get_feedback_count()
                 session.history.append(
                     {
                         "timestamp": session.updated_at,
@@ -1168,6 +1341,67 @@ class SessionStore:
                 )
             return copy.deepcopy(clo_json)
 
+    def repair_session(self, session_id: str) -> WorkbenchSession:
+        """
+        Run pre-drape 3D physics auto-repair on the active session, preserving the
+        original `before_score` and appending any new repairs to `repairs_applied`.
+        """
+        sid = self._validate_session_id(session_id)
+        with self._lock:
+            session = self._sessions.get(sid)
+            if session is None:
+                raise SessionNotFoundError(f"Unknown session_id: {sid!r}")
+
+            prev_assembly = copy.deepcopy(session.assembly)
+            prev_context = copy.deepcopy(session.context)
+            prev_report = copy.deepcopy(session.report)
+
+            try:
+                before_audit, after_audit = auto_repair_assembly(
+                    session.assembly,
+                    session.context,
+                    proxy=self._avatar_proxy,
+                )
+                prev_pa = prev_report.get("physics_audit") or {}
+                orig_before_score = (
+                    round(float(prev_pa["before_score"]), 4)
+                    if "before_score" in prev_pa
+                    else round(float(before_audit.score), 4)
+                )
+                existing_repairs = list(prev_pa.get("repairs_applied") or [])
+                combined_repairs = existing_repairs + list(after_audit.repairs_applied)
+
+                session.report["physics_audit"] = {
+                    "enabled": True,
+                    "before_score": orig_before_score,
+                    "after_score": round(float(after_audit.score), 4),
+                    "passed": bool(after_audit.passed),
+                    "repairs_applied": combined_repairs,
+                    "remaining_issues": [issue.to_dict() for issue in after_audit.issues],
+                }
+                session.auto_repair = True
+                session.assembly.validate()
+                session.context.validate()
+                self._refresh_report_and_view(session)
+                session.feedback_count = self.get_feedback_count()
+                session.history.append(
+                    {
+                        "timestamp": session.updated_at,
+                        "action": "repair_assembly",
+                        "repairs_applied": list(after_audit.repairs_applied),
+                        "before_score": orig_before_score,
+                        "after_score": round(float(after_audit.score), 4),
+                    }
+                )
+                self._persist_session(session)
+            except Exception:
+                session.assembly = prev_assembly
+                session.context = prev_context
+                session.report = prev_report
+                raise
+
+            return session
+
     def record_session_feedback(
         self,
         session_id: str,
@@ -1199,7 +1433,7 @@ class SessionStore:
                 if session.initial_context is not None
                 else session.context
             )
-            return store.record_correction(
+            record = store.record_correction(
                 before_assembly,
                 session.assembly,
                 before_context,
@@ -1207,3 +1441,8 @@ class SessionStore:
                 source_name=session.source_name,
                 notes=notes,
             )
+            if store is self.feedback_store:
+                session.feedback_count = self.get_feedback_count()
+            elif store.jsonl_path.is_file():
+                session.feedback_count = len(store.load_records())
+            return record

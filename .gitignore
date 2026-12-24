@@ -1,6 +1,7 @@
 # Runtime & probe outputs
 phase0_output/
 clo_runs/
+autosew_config.json
 
 # Active-learning local designer feedback logs & training datasets
 data/feedback/

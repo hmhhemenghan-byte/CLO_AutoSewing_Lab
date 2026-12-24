@@ -15,11 +15,24 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qs, unquote, urlparse
+
+from core_engine.config import (
+    get_repo_root,
+    resolve_runtime_options,
+)
+from core_engine.ml.retrain import (
+    DEFAULT_MODELS_DIR,
+    RetrainInProgressError,
+    RetrainJobManager,
+    VALID_RETRAIN_MODES,
+)
 
 from .session_store import (
     ALLOWED_CATEGORIES,
+    ALLOWED_MODES,
+    ALLOWED_SEAM_SCORERS,
     ALLOWED_VLM_PROVIDERS,
     MAX_UPLOAD_BYTES,
     PanelNotFoundError,
@@ -36,7 +49,7 @@ MAX_HTTP_BODY_BYTES = int(MAX_UPLOAD_BYTES * 1.45) + 65536
 
 
 class WorkbenchHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer bound to a SessionStore and optional initial session."""
+    """ThreadingHTTPServer bound to a SessionStore, RetrainJobManager, and optional initial session."""
 
     daemon_threads = True
     allow_reuse_address = True
@@ -46,9 +59,18 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         server_address: Tuple[str, int],
         store: SessionStore,
         initial_session_id: Optional[str] = None,
+        retrain_manager: Optional[RetrainJobManager] = None,
     ) -> None:
         self.store: SessionStore = store
         self.initial_session_id: Optional[str] = initial_session_id
+        self.retrain_manager: RetrainJobManager = (
+            retrain_manager
+            if retrain_manager is not None
+            else RetrainJobManager(
+                feedback_jsonl_path=store.feedback_jsonl_path,
+                models_dir=DEFAULT_MODELS_DIR,
+            )
+        )
         super().__init__(server_address, WorkbenchRequestHandler)
 
     @property
@@ -130,6 +152,28 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Request JSON payload must be an object")
         return parsed
 
+    def _read_optional_json_object(self) -> Dict[str, Any]:
+        raw = self._read_body()
+        if not raw or not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("Request body is not valid UTF-8 JSON") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("Request JSON payload must be an object")
+        return parsed
+
+    def _parse_query_bool(self, value: Optional[str], field_name: str, *, default: Optional[bool]) -> Optional[bool]:
+        if value is None or not value.strip():
+            return default
+        norm = value.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"Invalid boolean for query parameter {field_name!r}: {value!r}")
+
     def _path_segments(self, path: str) -> list[str]:
         return [unquote(seg) for seg in path.strip("/").split("/") if seg]
 
@@ -175,6 +219,39 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/config":
+                cfg = self.server.store.get_config()
+                self._send_json(HTTPStatus.OK, cfg.to_dict())
+                return
+
+            if path == "/api/ml/status":
+                models_dir = self.server.retrain_manager.models_dir
+                training_report: Optional[Dict[str, Any]] = None
+                tr_path = models_dir / "training_report.json"
+                if tr_path.is_file():
+                    try:
+                        training_report = json.loads(tr_path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                        training_report = None
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "feedback_record_count": self.server.store.get_feedback_count(),
+                        "feedback_jsonl_path": str(self.server.store.feedback_jsonl_path),
+                        "models": {
+                            "models_dir": str(models_dir),
+                            "seam_gnn_exists": (models_dir / "seam_gnn.onnx").is_file(),
+                            "seam_gnn_feedback_exists": (
+                                models_dir / "seam_gnn_feedback.onnx"
+                            ).is_file(),
+                            "panel_role_exists": (models_dir / "panel_role.onnx").is_file(),
+                        },
+                        "training_report": training_report,
+                        "latest_job": self.server.retrain_manager.get_latest_job(),
+                    },
+                )
+                return
+
             if path == "/api/sessions":
                 self._send_json(
                     HTTPStatus.OK,
@@ -186,6 +263,19 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 return
 
             segs = self._path_segments(path)
+            if len(segs) == 4 and segs[0] == "api" and segs[1] == "ml" and segs[2] == "retrain":
+                job_id = segs[3]
+                job = self.server.retrain_manager.get_job(job_id)
+                if job is None:
+                    self._send_error_json(
+                        HTTPStatus.NOT_FOUND,
+                        f"Unknown retrain job_id: {job_id!r}",
+                        "not_found",
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, job)
+                return
+
             if len(segs) == 3 and segs[0] == "api" and segs[1] == "sessions":
                 session = self.server.store.get_session(segs[2])
                 self._send_json(HTTPStatus.OK, session.to_payload())
@@ -225,8 +315,101 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
+        segs = self._path_segments(path)
 
         try:
+            # POST /api/sessions/<id>/repair
+            if (
+                len(segs) == 4
+                and segs[0] == "api"
+                and segs[1] == "sessions"
+                and segs[3] == "repair"
+            ):
+                _ = self._read_optional_json_object()
+                session = self.server.store.repair_session(segs[2])
+                self._send_json(HTTPStatus.OK, session.to_payload())
+                return
+
+            # POST /api/sessions/<id>/feedback
+            if (
+                len(segs) == 4
+                and segs[0] == "api"
+                and segs[1] == "sessions"
+                and segs[3] == "feedback"
+            ):
+                session_id = segs[2]
+                body = self._read_optional_json_object()
+                notes = body.get("notes")
+                if notes is not None:
+                    if not isinstance(notes, str):
+                        raise ValueError("notes must be a string or null")
+                    if len(notes) > 2000:
+                        raise ValueError("notes must be at most 2000 characters")
+                record = self.server.store.record_session_feedback(session_id, notes=notes)
+                total_records = self.server.store.get_feedback_count()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "status": "ok",
+                        "session_id": session_id,
+                        "record_id": record.record_id,
+                        "source_name": record.source_name,
+                        "panel_edits_count": len(record.panel_edits),
+                        "added_seams_count": len(record.added_seams),
+                        "removed_seams_count": len(record.removed_seams),
+                        "flipped_seams_count": len(record.flipped_seams),
+                        "kept_seams_count": len(record.kept_seams),
+                        "labeled_pairs_count": len(record.labeled_pairs),
+                        "total_feedback_records": total_records,
+                    },
+                )
+                return
+
+            # POST /api/ml/retrain
+            if path == "/api/ml/retrain":
+                body = self._read_optional_json_object()
+                allowed_keys = {"mode", "epochs", "background"}
+                unknown = set(body.keys()) - allowed_keys
+                if unknown:
+                    raise ValueError(f"Unsupported retrain options: {sorted(unknown)}")
+
+                retrain_mode = body.get("mode", "feedback")
+                if not isinstance(retrain_mode, str) or retrain_mode.strip().lower() not in VALID_RETRAIN_MODES:
+                    raise ValueError(
+                        f"Invalid retrain mode {retrain_mode!r}; expected one of {VALID_RETRAIN_MODES}"
+                    )
+
+                epochs_raw = body.get("epochs", 5)
+                if isinstance(epochs_raw, bool) or not isinstance(epochs_raw, int):
+                    raise ValueError("epochs must be an integer in [1, 200]")
+                if epochs_raw < 1 or epochs_raw > 200:
+                    raise ValueError(f"epochs must be in [1, 200], got {epochs_raw}")
+
+                background = body.get("background", True)
+                if not isinstance(background, bool):
+                    raise ValueError("background must be a boolean")
+
+                try:
+                    job = self.server.retrain_manager.start_job(
+                        mode=retrain_mode.strip().lower(),
+                        epochs=epochs_raw,
+                        background=background,
+                    )
+                except RetrainInProgressError as exc:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "error": str(exc),
+                            "code": "retrain_in_progress",
+                            "job_id": exc.job_id,
+                        },
+                    )
+                    return
+
+                status_code = HTTPStatus.ACCEPTED if background else HTTPStatus.OK
+                self._send_json(status_code, job)
+                return
+
             if path != "/api/analyze":
                 self._send_error_json(HTTPStatus.NOT_FOUND, "Endpoint not found", "not_found")
                 return
@@ -236,8 +419,25 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
 
             if content_type == "application/json" or not content_type:
                 body = self._read_json_object()
-                category = str(body.get("category", "auto"))
-                vlm_provider = str(body.get("vlm_provider", "rules"))
+                category = body.get("category", "auto")
+                if not isinstance(category, str):
+                    raise ValueError("category must be a string")
+
+                mode = body.get("mode")
+                if mode is not None and not isinstance(mode, str):
+                    raise ValueError("mode must be a string")
+                vlm_provider = body.get("vlm_provider")
+                if vlm_provider is not None and not isinstance(vlm_provider, str):
+                    raise ValueError("vlm_provider must be a string")
+                seam_scorer = body.get("seam_scorer")
+                if seam_scorer is not None and not isinstance(seam_scorer, str):
+                    raise ValueError("seam_scorer must be a string")
+                neural = body.get("neural")
+                if neural is not None and not isinstance(neural, bool):
+                    raise ValueError("neural must be a boolean")
+                auto_repair = body.get("auto_repair", True)
+                if auto_repair is not None and not isinstance(auto_repair, bool):
+                    raise ValueError("auto_repair must be a boolean")
 
                 b64_data = (
                     body.get("content_base64")
@@ -259,6 +459,10 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                         raw_bytes=raw_bytes,
                         category=category,
                         vlm_provider=vlm_provider,
+                        seam_scorer=seam_scorer,
+                        neural=neural,
+                        auto_repair=True if auto_repair is None else auto_repair,
+                        mode=mode,
                     )
                 elif "file_path" in body:
                     file_path = body.get("file_path")
@@ -268,6 +472,10 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                         file_path=file_path.strip(),
                         category=category,
                         vlm_provider=vlm_provider,
+                        seam_scorer=seam_scorer,
+                        neural=neural,
+                        auto_repair=True if auto_repair is None else auto_repair,
+                        mode=mode,
                     )
                 else:
                     raise ValueError(
@@ -286,12 +494,24 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                     )
                 raw_bytes = self._read_body()
                 category = (query.get("category", ["auto"])[0]) or "auto"
-                vlm_provider = (query.get("vlm_provider", ["rules"])[0]) or "rules"
+                mode = (query.get("mode", [None])[0]) or None
+                vlm_provider = (query.get("vlm_provider", [None])[0]) or None
+                seam_scorer = (query.get("seam_scorer", [None])[0]) or None
+                neural = self._parse_query_bool(
+                    query.get("neural", [None])[0], "neural", default=None
+                )
+                auto_repair = self._parse_query_bool(
+                    query.get("auto_repair", [None])[0], "auto_repair", default=True
+                )
                 session = self.server.store.create_from_bytes(
                     filename=unquote(filename),
                     raw_bytes=raw_bytes,
                     category=category,
                     vlm_provider=vlm_provider,
+                    seam_scorer=seam_scorer,
+                    neural=neural,
+                    auto_repair=True if auto_repair is None else auto_repair,
+                    mode=mode,
                 )
 
             self._send_json(HTTPStatus.OK, session.to_payload())
@@ -306,6 +526,29 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 "Failed to analyze pattern file",
                 "analysis_error",
+            )
+
+    def do_PUT(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        try:
+            if path == "/api/config":
+                body = self._read_json_object()
+                if not body:
+                    raise ValueError("Config update payload must contain at least one field")
+                updated = self.server.store.save_config_updates(body)
+                self._send_json(HTTPStatus.OK, updated.to_dict())
+                return
+
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Endpoint not found", "not_found")
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc), "invalid_input")
+        except Exception:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "Internal server error while updating configuration",
+                "internal_error",
             )
 
     def do_PATCH(self) -> None:  # noqa: N802
@@ -415,7 +658,14 @@ def create_server(
     arrangement_list_path: Optional[Path] = None,
     open_file: Optional[Path] = None,
     category: str = "auto",
-    vlm_provider: str = "rules",
+    vlm_provider: Optional[str] = None,
+    seam_scorer: Optional[str] = None,
+    neural: Optional[bool] = None,
+    auto_repair: bool = True,
+    mode: Optional[str] = None,
+    config_path: Optional[Union[str, Path]] = None,
+    feedback_jsonl_path: Optional[Union[str, Path]] = None,
+    retrain_manager: Optional[RetrainJobManager] = None,
 ) -> WorkbenchHTTPServer:
     """Create a configured `WorkbenchHTTPServer` bound strictly to `host:port`."""
     resolved_store = (
@@ -424,6 +674,8 @@ def create_server(
         else SessionStore(
             storage_dir=storage_dir,
             arrangement_list_path=arrangement_list_path,
+            feedback_jsonl_path=feedback_jsonl_path,
+            config_path=config_path,
         )
     )
     initial_session_id: Optional[str] = None
@@ -432,30 +684,35 @@ def create_server(
             open_file,
             category=category,
             vlm_provider=vlm_provider,
+            seam_scorer=seam_scorer,
+            neural=neural,
+            auto_repair=auto_repair,
+            mode=mode,
         )
         initial_session_id = session.session_id
     return WorkbenchHTTPServer(
         (host, int(port)),
         store=resolved_store,
         initial_session_id=initial_session_id,
+        retrain_manager=retrain_manager,
     )
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="web_ui.server",
-        description="Run the CLO_AutoSewing_Lab Phase 3 Local Interactive Visual Inspector.",
+        description="Run the CLO_AutoSewing_Lab Phase 3/5 Local Interactive Visual Inspector.",
     )
     parser.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="Bind host address (default: 127.0.0.1 for local-only security).",
+        default=None,
+        help="Bind host address (default: config web_ui_host or 127.0.0.1).",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=8765,
-        help="TCP port to listen on (default: 8765; use 0 for ephemeral port).",
+        default=None,
+        help="TCP port to listen on (default: config web_ui_port or 8765; use 0 for ephemeral port).",
     )
     parser.add_argument(
         "--open-file",
@@ -464,15 +721,40 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--category",
-        default="auto",
+        default=None,
         choices=ALLOWED_CATEGORIES,
-        help="Garment category hint for --open-file (default: auto).",
+        help="Garment category hint for --open-file (default: config or auto).",
+    )
+    parser.add_argument(
+        "--mode",
+        default=None,
+        choices=ALLOWED_MODES,
+        help="Pipeline inference preset mode (rules | neural | ollama).",
     )
     parser.add_argument(
         "--vlm-provider",
-        default="rules",
+        default=None,
         choices=ALLOWED_VLM_PROVIDERS,
-        help="Classifier provider for --open-file (default: rules).",
+        help="Classifier provider for --open-file (default: config or rules).",
+    )
+    parser.add_argument(
+        "--seam-scorer",
+        default=None,
+        choices=ALLOWED_SEAM_SCORERS,
+        help="Seam scoring backend (rules | sinkhorn | onnx).",
+    )
+    parser.add_argument(
+        "--neural",
+        action="store_true",
+        default=None,
+        help="Enable neural mode (PanelRoleNet + EdgeSeamGNN ONNX).",
+    )
+    parser.add_argument(
+        "--no-auto-repair",
+        dest="auto_repair",
+        action="store_false",
+        default=None,
+        help="Disable automatic pre-drape 3D physics repair on initial load.",
     )
     parser.add_argument(
         "--storage-dir",
@@ -484,6 +766,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path override to arrangement_list.json.",
     )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional path to autosew_config.json.",
+    )
+    parser.add_argument(
+        "--feedback-jsonl",
+        default=None,
+        help="Optional path to feedback corrections JSONL file.",
+    )
     return parser
 
 
@@ -491,14 +783,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    repo_root = get_repo_root()
+    cfg_path: Optional[Path] = None
+    if args.config:
+        p = Path(args.config).expanduser()
+        cfg_path = p.resolve() if p.is_absolute() else (repo_root / p).resolve()
+
+    resolved = resolve_runtime_options(
+        config_path=cfg_path,
+        repo_root=repo_root,
+        mode=args.mode,
+        vlm_provider=args.vlm_provider,
+        seam_scorer=args.seam_scorer,
+        neural=args.neural,
+        auto_repair=args.auto_repair,
+        category=args.category,
+    )
+    host = args.host if args.host is not None else resolved["web_ui_host"]
+    port = args.port if args.port is not None else resolved["web_ui_port"]
+
     server = create_server(
-        host=args.host,
-        port=args.port,
+        host=host,
+        port=port,
         storage_dir=Path(args.storage_dir) if args.storage_dir else None,
         arrangement_list_path=Path(args.arrangement_list) if args.arrangement_list else None,
         open_file=Path(args.open_file) if args.open_file else None,
-        category=args.category,
-        vlm_provider=args.vlm_provider,
+        category=resolved["category"],
+        vlm_provider=resolved["vlm_provider"],
+        seam_scorer=resolved["seam_scorer"],
+        neural=resolved["neural"],
+        auto_repair=resolved["auto_repair"],
+        mode=resolved["mode"],
+        config_path=cfg_path,
+        feedback_jsonl_path=args.feedback_jsonl,
     )
     url = server.base_url
     if server.initial_session_id:

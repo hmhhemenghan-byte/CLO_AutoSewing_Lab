@@ -634,6 +634,80 @@
       text-align: center;
     }
 
+    .chk-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      white-space: nowrap;
+      user-select: none;
+    }
+
+    .chk-inline input {
+      accent-color: var(--accent);
+      margin: 0;
+    }
+
+    .inspector-cards {
+      border-top: 1px solid var(--border);
+      background: var(--bg-surface);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 44%;
+      overflow-y: auto;
+    }
+
+    .audit-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .audit-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .audit-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 110px;
+      overflow-y: auto;
+      font-size: 11px;
+    }
+
+    .audit-item {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 7px;
+      line-height: 1.35;
+      color: var(--text-secondary);
+    }
+
+    .audit-item-title {
+      font-weight: 700;
+      font-family: var(--font-mono);
+      color: var(--text-primary);
+    }
+
+    .mono-stat {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
     /* SVG styles */
     .panel-outline {
       fill: rgba(30, 41, 59, 0.72);
@@ -750,6 +824,18 @@
           <option value="outerwear">Outerwear</option>
           <option value="other">Other</option>
         </select>
+        <select id="mode-select" aria-label="Inference mode">
+          <option value="rules">Mode: Rules (Offline)</option>
+          <option value="neural">Mode: ONNX Neural (EdgeSeamGNN + PanelRoleNet)</option>
+          <option value="ollama">Mode: Ollama VLM (qwen2.5vl:7b)</option>
+        </select>
+        <label class="chk-inline" title="Run pre-drape 3D physics auto-repair during analysis">
+          <input id="chk-auto-repair" type="checkbox" checked />
+          <span>Auto-Repair</span>
+        </label>
+        <button id="btn-save-config" class="btn btn-sm" type="button" title="Save current Mode/Category/Auto-Repair as default in autosew_config.json">
+          Save Default
+        </button>
         <button id="btn-load-path" class="btn" type="button">Load</button>
       </div>
 
@@ -893,6 +979,46 @@
             </div>
           </div>
         </div>
+
+        <div class="inspector-cards">
+          <!-- Live Physics Audit & Auto-Repair Panel -->
+          <section class="audit-card" aria-label="Physics Audit">
+            <div class="audit-head">
+              <span class="section-title" style="margin:0;">Physics Audit</span>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <span id="physics-scores" class="mono-stat">- -&gt; -</span>
+                <span id="physics-badge" class="pill pill-neutral">N/A</span>
+              </div>
+            </div>
+            <div id="physics-repairs-list" class="audit-list">
+              <div class="mono-stat" style="color:var(--text-muted);">No repairs applied yet.</div>
+            </div>
+            <div id="physics-issues-list" class="audit-list"></div>
+            <button id="btn-run-repair" class="btn btn-primary btn-sm" type="button" disabled>
+              Run Auto-Repair
+            </button>
+          </section>
+
+          <!-- Active-Learning Feedback & Retrain Panel -->
+          <section class="audit-card" aria-label="Active Learning Feedback and Retrain">
+            <div class="audit-head">
+              <span class="section-title" style="margin:0;">Active Learning &amp; ML</span>
+              <span id="feedback-count-badge" class="pill pill-accent">0 saved</span>
+            </div>
+            <input id="feedback-notes" type="text" maxlength="2000" placeholder="Optional designer correction note..." aria-label="Feedback correction notes" />
+            <div style="display:flex; gap:6px;">
+              <button id="btn-save-feedback" class="btn btn-success btn-sm" type="button" style="flex:1 1 auto;" disabled>
+                Save Correction to Feedback Store
+              </button>
+              <button id="btn-retrain" class="btn btn-sm" type="button">
+                Retrain Models
+              </button>
+            </div>
+            <div id="retrain-status" class="mono-stat" style="color:var(--text-muted);">
+              ML status: checking...
+            </div>
+          </section>
+        </div>
       </aside>
     </main>
   </div>
@@ -915,6 +1041,8 @@
         layoutMode: "auto", // "auto" | "packed" | "native"
         selectedStyle: "Curved",
         busy: false,
+        feedbackCount: 0,
+        retrainPollTimer: null,
         viewBox: { x: -100, y: -100, w: 800, h: 600 },
         panning: false,
         panStart: null,
@@ -926,6 +1054,9 @@
         btnEmptyUpload: document.getElementById("btn-empty-upload"),
         localPathInput: document.getElementById("local-path-input"),
         categorySelect: document.getElementById("category-select"),
+        modeSelect: document.getElementById("mode-select"),
+        chkAutoRepair: document.getElementById("chk-auto-repair"),
+        btnSaveConfig: document.getElementById("btn-save-config"),
         btnLoadPath: document.getElementById("btn-load-path"),
         btnExport: document.getElementById("btn-export"),
         triageStrip: document.getElementById("triage-strip"),
@@ -967,6 +1098,16 @@
         edOrientation: document.getElementById("ed-orientation"),
         btnApplyPanel: document.getElementById("btn-apply-panel"),
         seamsList: document.getElementById("seams-list"),
+        physicsScores: document.getElementById("physics-scores"),
+        physicsBadge: document.getElementById("physics-badge"),
+        physicsRepairsList: document.getElementById("physics-repairs-list"),
+        physicsIssuesList: document.getElementById("physics-issues-list"),
+        btnRunRepair: document.getElementById("btn-run-repair"),
+        feedbackCountBadge: document.getElementById("feedback-count-badge"),
+        feedbackNotes: document.getElementById("feedback-notes"),
+        btnSaveFeedback: document.getElementById("btn-save-feedback"),
+        btnRetrain: document.getElementById("btn-retrain"),
+        retrainStatus: document.getElementById("retrain-status"),
       };
 
       function showToast(msg, kind) {
@@ -986,6 +1127,9 @@
         els.btnLoadPath.disabled = isLoading;
         els.btnApplyPanel.disabled = isLoading;
         els.btnExport.disabled = isLoading || !state.session;
+        els.btnRunRepair.disabled = isLoading || !state.session;
+        els.btnSaveFeedback.disabled = isLoading || !state.session;
+        els.btnSaveConfig.disabled = isLoading;
       }
 
       async function apiFetch(url, options) {
@@ -1130,10 +1274,79 @@
 
         addPill(s.source_name + " (r" + s.revision + ")", "pill-neutral");
         addPill(s.lossless_mode ? "Lossless CLO" : "Synthesized CLO", "pill-accent");
+        if (s.mode) {
+          const nmu = s.neural_models_used || {};
+          const modeLabel = nmu.seam_gnn_onnx_used ? (s.mode + " (ONNX)") : s.mode;
+          addPill("Mode: " + modeLabel, "pill-neutral");
+        }
         addPill("H:" + (pt.high + st.high), "pill-high");
         addPill("M:" + (pt.medium + st.medium), "pill-medium");
         addPill("L:" + (pt.low + st.low), "pill-low");
         addPill(t.needs_manual_review ? "REVIEW NEEDED" : "ALL HIGH", t.needs_manual_review ? "pill-medium" : "pill-high");
+      }
+
+      function renderPhysicsAndML() {
+        els.feedbackCountBadge.textContent = String(state.feedbackCount || 0) + " saved";
+        els.btnRunRepair.disabled = state.busy || !state.session;
+        els.btnSaveFeedback.disabled = state.busy || !state.session;
+
+        els.physicsRepairsList.textContent = "";
+        els.physicsIssuesList.textContent = "";
+
+        if (!state.session) {
+          els.physicsScores.textContent = "- -> -";
+          els.physicsBadge.className = "pill pill-neutral";
+          els.physicsBadge.textContent = "N/A";
+          const note = document.createElement("div");
+          note.className = "mono-stat";
+          note.style.color = "var(--text-muted)";
+          note.textContent = "Load a pattern to inspect physics audit.";
+          els.physicsRepairsList.appendChild(note);
+          return;
+        }
+
+        const pa = state.session.physics_audit || {};
+        const beforeSc = typeof pa.before_score === "number" ? pa.before_score.toFixed(2) : "-";
+        const afterSc = typeof pa.after_score === "number" ? pa.after_score.toFixed(2) : "-";
+        els.physicsScores.textContent = beforeSc + " -> " + afterSc;
+
+        const passed = Boolean(pa.passed);
+        els.physicsBadge.className = "pill " + (passed ? "pill-high" : "pill-low");
+        els.physicsBadge.textContent = passed ? "PASSED" : "ISSUES";
+
+        const repairs = pa.repairs_applied || [];
+        if (repairs.length === 0) {
+          const rEmpty = document.createElement("div");
+          rEmpty.className = "mono-stat";
+          rEmpty.style.color = "var(--text-muted)";
+          rEmpty.textContent = "Repairs applied: none";
+          els.physicsRepairsList.appendChild(rEmpty);
+        } else {
+          for (const rep of repairs) {
+            const item = document.createElement("div");
+            item.className = "audit-item";
+            item.textContent = rep;
+            els.physicsRepairsList.appendChild(item);
+          }
+        }
+
+        const issues = pa.remaining_issues || [];
+        for (const iss of issues) {
+          const item = document.createElement("div");
+          item.className = "audit-item";
+          const title = document.createElement("div");
+          title.className = "audit-item-title";
+          title.textContent = "[" + String(iss.severity || "warn").toUpperCase() + "] " + String(iss.code || "ISSUE");
+          const msg = document.createElement("div");
+          msg.textContent = String(iss.message || "");
+          const fix = document.createElement("div");
+          fix.style.color = "#7dd3fc";
+          fix.textContent = iss.suggested_fix ? ("Fix: " + iss.suggested_fix) : "";
+          item.appendChild(title);
+          item.appendChild(msg);
+          if (iss.suggested_fix) item.appendChild(fix);
+          els.physicsIssuesList.appendChild(item);
+        }
       }
 
       function populateArrangementOptions(filterText, currentTarget) {
@@ -1606,11 +1819,15 @@
         renderTriage();
         renderPanelInspector();
         renderSeamsInspector();
+        renderPhysicsAndML();
         renderCanvas();
       }
 
       function applySession(payload, shouldFit) {
         state.session = payload;
+        if (typeof payload.feedback_count === "number") {
+          state.feedbackCount = payload.feedback_count;
+        }
         const panels = (payload.view && payload.view.panels) || [];
         const seams = (payload.view && payload.view.seams) || [];
         if (state.selectedPanelId && !panels.some((p) => p.panel_id === state.selectedPanelId)) {
@@ -1632,7 +1849,7 @@
           return;
         }
         hideToast();
-        setLoading(true, "Analyzing " + filePath.trim() + "...");
+        setLoading(true, "Analyzing " + filePath.trim() + " [" + els.modeSelect.value + "]...");
         try {
           const data = await apiFetch("/api/analyze", {
             method: "POST",
@@ -1640,10 +1857,12 @@
             body: JSON.stringify({
               file_path: filePath.trim(),
               category: els.categorySelect.value,
+              mode: els.modeSelect.value,
+              auto_repair: Boolean(els.chkAutoRepair.checked),
             }),
           });
           applySession(data, true);
-          showToast("Loaded " + data.source_name + " (" + data.summary.panel_count + " panels, " + data.summary.seam_interval_count + " seams).", "success");
+          showToast("Loaded " + data.source_name + " (" + data.summary.panel_count + " panels, " + data.summary.seam_interval_count + " seams, mode=" + data.mode + ").", "success");
         } catch (err) {
           showToast(err.message || "Failed to load pattern file.", "error");
         } finally {
@@ -1654,7 +1873,7 @@
       async function analyzeUploadedFile(file) {
         if (!file) return;
         hideToast();
-        setLoading(true, "Uploading & analyzing " + file.name + "...");
+        setLoading(true, "Uploading & analyzing " + file.name + " [" + els.modeSelect.value + "]...");
         try {
           const buf = await file.arrayBuffer();
           const bytes = new Uint8Array(buf);
@@ -1671,10 +1890,12 @@
               filename: file.name,
               content_base64: b64,
               category: els.categorySelect.value,
+              mode: els.modeSelect.value,
+              auto_repair: Boolean(els.chkAutoRepair.checked),
             }),
           });
           applySession(data, true);
-          showToast("Loaded " + data.source_name + " (" + data.summary.panel_count + " panels, " + data.summary.seam_interval_count + " seams).", "success");
+          showToast("Loaded " + data.source_name + " (" + data.summary.panel_count + " panels, " + data.summary.seam_interval_count + " seams, mode=" + data.mode + ").", "success");
         } catch (err) {
           showToast(err.message || "Failed to upload pattern file.", "error");
         } finally {
@@ -1723,8 +1944,156 @@
         }
       }
 
+      async function saveDefaultConfig() {
+        hideToast();
+        try {
+          const updated = await apiFetch("/api/config", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              mode: els.modeSelect.value,
+              category: els.categorySelect.value,
+              auto_repair: Boolean(els.chkAutoRepair.checked),
+            }),
+          });
+          els.modeSelect.value = updated.mode || "rules";
+          els.categorySelect.value = updated.category || "auto";
+          els.chkAutoRepair.checked = updated.auto_repair !== false;
+          showToast("Saved default configuration (mode=" + updated.mode + ").", "success");
+        } catch (err) {
+          showToast(err.message || "Failed to save configuration.", "error");
+        }
+      }
+
+      async function runRepair() {
+        if (!state.session) return;
+        hideToast();
+        setLoading(true, "Running pre-drape 3D physics auto-repair...");
+        try {
+          const url = "/api/sessions/" + encodeURIComponent(state.session.session_id) + "/repair";
+          const data = await apiFetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          applySession(data, false);
+          const pa = data.physics_audit || {};
+          showToast(
+            "Physics audit: " + (pa.before_score !== undefined ? pa.before_score.toFixed(2) : "-") +
+            " -> " + (pa.after_score !== undefined ? pa.after_score.toFixed(2) : "-") +
+            " (" + (pa.passed ? "PASSED" : "ISSUES") + ").",
+            pa.passed ? "success" : "info"
+          );
+        } catch (err) {
+          showToast(err.message || "Failed to run physics auto-repair.", "error");
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      async function saveFeedback() {
+        if (!state.session) return;
+        hideToast();
+        setLoading(true, "Saving correction to active-learning Feedback Store...");
+        try {
+          const url = "/api/sessions/" + encodeURIComponent(state.session.session_id) + "/feedback";
+          const notesVal = els.feedbackNotes.value.trim();
+          const data = await apiFetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ notes: notesVal ? notesVal : null }),
+          });
+          state.feedbackCount = Number(data.total_feedback_records || 0);
+          renderPhysicsAndML();
+          showToast(
+            "Saved feedback record " + data.record_id + " (" + data.labeled_pairs_count + " labeled pairs, total " + state.feedbackCount + ").",
+            "success"
+          );
+        } catch (err) {
+          showToast(err.message || "Failed to save feedback correction.", "error");
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      function renderMlStatusSummary(statusData) {
+        if (!statusData) return;
+        if (typeof statusData.feedback_record_count === "number") {
+          state.feedbackCount = statusData.feedback_record_count;
+          els.feedbackCountBadge.textContent = String(state.feedbackCount) + " saved";
+        }
+        const m = statusData.models || {};
+        const job = statusData.latest_job;
+        let text = "ONNX: " + (m.seam_gnn_exists ? "seam_gnn" : "none") + "/" + (m.panel_role_exists ? "panel_role" : "none");
+        if (job) {
+          text += " | Last job " + job.job_id + ": " + job.status;
+          if (job.result && job.result.after_metrics) {
+            text += " (loss=" + job.result.after_metrics.loss + ", f1=" + job.result.after_metrics.f1 + ")";
+          } else if (job.result && job.result.reason) {
+            text += " (" + job.result.reason + ")";
+          }
+        }
+        els.retrainStatus.textContent = text;
+      }
+
+      function stopRetrainPolling() {
+        if (state.retrainPollTimer) {
+          clearTimeout(state.retrainPollTimer);
+          state.retrainPollTimer = null;
+        }
+      }
+
+      async function pollRetrainJob(jobId) {
+        stopRetrainPolling();
+        try {
+          const job = await apiFetch("/api/ml/retrain/" + encodeURIComponent(jobId));
+          let msg = "Retrain job " + job.job_id + ": " + job.status;
+          if (job.result && job.result.after_metrics) {
+            msg += " | loss=" + job.result.after_metrics.loss + ", f1=" + job.result.after_metrics.f1;
+          } else if (job.result && job.result.reason) {
+            msg += " (" + job.result.reason + ")";
+          } else if (job.error) {
+            msg += " (" + job.error + ")";
+          }
+          els.retrainStatus.textContent = msg;
+
+          if (job.status === "queued" || job.status === "running") {
+            state.retrainPollTimer = setTimeout(() => pollRetrainJob(jobId), 800);
+          } else {
+            els.btnRetrain.disabled = false;
+            showToast(msg, job.status === "failed" ? "error" : "success");
+          }
+        } catch (err) {
+          els.btnRetrain.disabled = false;
+          els.retrainStatus.textContent = "Retrain poll error: " + (err.message || err);
+        }
+      }
+
+      async function triggerRetrain() {
+        hideToast();
+        els.btnRetrain.disabled = true;
+        els.retrainStatus.textContent = "Starting feedback retrain job...";
+        try {
+          const job = await apiFetch("/api/ml/retrain", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: "feedback", epochs: 5, background: true }),
+          });
+          els.retrainStatus.textContent = "Retrain job " + job.job_id + ": " + job.status;
+          pollRetrainJob(job.job_id);
+        } catch (err) {
+          els.btnRetrain.disabled = false;
+          els.retrainStatus.textContent = "Retrain failed: " + (err.message || err);
+          showToast(err.message || "Failed to start retrain job.", "error");
+        }
+      }
+
       // Wire controls
       els.toastClose.addEventListener("click", hideToast);
+      els.btnSaveConfig.addEventListener("click", saveDefaultConfig);
+      els.btnRunRepair.addEventListener("click", runRepair);
+      els.btnSaveFeedback.addEventListener("click", saveFeedback);
+      els.btnRetrain.addEventListener("click", triggerRetrain);
       els.btnUpload.addEventListener("click", () => els.fileUpload.click());
       els.btnEmptyUpload.addEventListener("click", () => els.fileUpload.click());
       els.fileUpload.addEventListener("change", () => {
@@ -1885,12 +2254,27 @@
         }
       });
 
-      // Bootstrap: load 110 arrangement points + optional preloaded session
+      // Bootstrap: load 110 arrangement points, persisted config, ML status, and optional preloaded session
       async function bootstrap() {
         try {
-          const ptsData = await apiFetch("/api/arrangement-points");
-          state.arrangementPoints = ptsData.points || [];
+          const [ptsData, cfgData, mlStatus] = await Promise.all([
+            apiFetch("/api/arrangement-points"),
+            apiFetch("/api/config").catch(() => null),
+            apiFetch("/api/ml/status").catch(() => null),
+          ]);
+          state.arrangementPoints = (ptsData && ptsData.points) || [];
           populateArrangementOptions("", "");
+
+          if (cfgData) {
+            if (cfgData.mode) els.modeSelect.value = cfgData.mode;
+            if (cfgData.category) els.categorySelect.value = cfgData.category;
+            if (typeof cfgData.auto_repair === "boolean") {
+              els.chkAutoRepair.checked = cfgData.auto_repair;
+            }
+          }
+          if (mlStatus) {
+            renderMlStatusSummary(mlStatus);
+          }
 
           const params = new URLSearchParams(window.location.search);
           let initialId = params.get("session");

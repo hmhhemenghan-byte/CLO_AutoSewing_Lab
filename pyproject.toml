@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "clo-auto-sewing-lab"
 version = "0.1.0"
@@ -13,10 +17,23 @@ dependencies = [
     "pymupdf>=1.24",
 ]
 
+[project.scripts]
+autosew = "core_engine.cli:main"
+autosew-ui = "web_ui.server:main"
+autosew-batch = "core_engine.batch:main"
+autosew-pipeline = "core_engine.pipeline:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",
 ]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["core_engine*", "web_ui*", "clo_bridge*"]
+
+[tool.setuptools.package-data]
+web_ui = ["static/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
