@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0.0",
+  "feature_dim": 48,
+  "labels": [
+    "bodice_front",
+    "bodice_back",
+    "sleeve_left",
+    "sleeve_right",
+    "collar",
+    "cuff_left",
+    "cuff_right",
+    "waistband",
+    "skirt_front",
+    "skirt_back",
+    "pant_front_left",
+    "pant_front_right",
+    "pant_back_left",
+    "pant_back_right",
+    "other"
+  ]
+}

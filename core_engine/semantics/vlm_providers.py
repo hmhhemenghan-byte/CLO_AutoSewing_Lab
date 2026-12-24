@@ -4,9 +4,13 @@ Live Vision-Language Model (VLM) classifier adapters using pure Python stdlib HT
 Provides:
   - `OpenAICompatibleVLMClassifier`: Chat Completions multimodal API
     (OpenAI, Azure-compatible proxies, Ollama/vLLM OpenAI-compatible servers, etc.)
+  - `OllamaVLMClassifier`: Local Ollama OpenAI-compatible multimodal preset
+    (defaults to `http://127.0.0.1:11434/v1`, model `qwen2.5vl:7b`, no API key required,
+    120s cold-load timeout, optional `keep_alive` control)
   - `GeminiVLMClassifier`: Google Gemini `generateContent` multimodal API
     (passes API key strictly via `x-goog-api-key` header, never in URL query string)
-  - `create_vlm_classifier`: factory supporting `"rules"`, `"mock"`, `"openai"`, `"gemini"`
+  - `create_vlm_classifier`: factory supporting `"rules"`, `"mock"`, `"openai"`,
+    `"gemini"`, `"ollama"`
 
 Security:
   - API keys are read from arguments or environment variables (`CLO_VLM_API_KEY`,
@@ -19,7 +23,7 @@ import io
 import json
 import os
 import re
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 import urllib.error
 import urllib.request
 
@@ -159,6 +163,7 @@ def _parse_vlm_json_response(
 
     known_ids = {p.panel_id for p in assembly.panels}
     name_to_id = {p.name: p.panel_id for p in assembly.panels}
+    idx_to_id = {str(i): p.panel_id for i, p in enumerate(assembly.panels)}
 
     raw_panels = data.get("panels")
     if isinstance(raw_panels, Mapping):
@@ -172,13 +177,22 @@ def _parse_vlm_json_response(
     for key_id, entry in iterable:
         if not isinstance(entry, Mapping):
             continue
-        pid = entry.get("panel_id") or key_id
-        if not isinstance(pid, str) or not pid:
+        pid_raw = entry.get("panel_id") if entry.get("panel_id") is not None else key_id
+        if isinstance(pid_raw, int) and not isinstance(pid_raw, bool):
+            pid = str(pid_raw)
+        elif isinstance(pid_raw, str):
+            pid = pid_raw.strip()
+        else:
+            continue
+        if not pid:
             continue
         if pid not in known_ids:
-            pid = name_to_id.get(pid, "")
-            if not pid:
-                continue
+            if pid in name_to_id:
+                pid = name_to_id[pid]
+            else:
+                pid = idx_to_id.get(pid.strip("[]"), "")
+                if not pid:
+                    continue
 
         role = str(entry.get("semantic_role") or "unknown").strip() or "unknown"
         side_raw = str(entry.get("side") or "unknown").strip().lower()
@@ -262,8 +276,28 @@ def _sanitize_error(exc: Exception, secret: str) -> str:
     return msg
 
 
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
+DEFAULT_OLLAMA_MODEL = "qwen2.5vl:7b"
+DEFAULT_OLLAMA_API_KEY = "ollama"
+DEFAULT_OLLAMA_TIMEOUT_SEC = 120
+
+
+def _parse_env_keep_alive(raw: Optional[str]) -> Optional[Union[int, str]]:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    if stripped.lstrip("-").isdigit():
+        return int(stripped)
+    return stripped
+
+
 class OpenAICompatibleVLMClassifier(PanelClassifierBackend):
     """Multimodal classifier targeting OpenAI Chat Completions-compatible APIs."""
+
+    _provider_name: str = "openai"
+    _default_non_secret_key: str = ""
 
     def __init__(
         self,
@@ -272,6 +306,7 @@ class OpenAICompatibleVLMClassifier(PanelClassifierBackend):
         base_url: Optional[str] = None,
         model: Optional[str] = None,
         timeout_sec: int = 60,
+        keep_alive: Optional[Union[int, float, str]] = None,
         fallback_backend: Optional[PanelClassifierBackend] = None,
         transport: Optional[HttpTransport] = None,
         sheet_size: Tuple[int, int] = (1024, 1024),
@@ -294,6 +329,7 @@ class OpenAICompatibleVLMClassifier(PanelClassifierBackend):
         ).rstrip("/")
         self.model = model or os.environ.get("CLO_VLM_MODEL") or "gpt-4o-mini"
         self.timeout_sec = max(1, int(timeout_sec))
+        self.keep_alive = keep_alive
         self.fallback_backend = (
             fallback_backend if fallback_backend is not None else GeometryRuleClassifier()
         )
@@ -337,6 +373,8 @@ class OpenAICompatibleVLMClassifier(PanelClassifierBackend):
                 }
             ],
         }
+        if self.keep_alive is not None:
+            payload["keep_alive"] = self.keep_alive
 
         vlm_results: Dict[str, PanelClassification] = {}
         try:
@@ -347,14 +385,72 @@ class OpenAICompatibleVLMClassifier(PanelClassifierBackend):
             content = (choices[0].get("message") or {}).get("content")
             if not isinstance(content, str):
                 raise ValueError("Missing text 'message.content' in OpenAI-compatible response")
-            vlm_results = _parse_vlm_json_response(content, assembly, f"openai:{self.model}")
+            vlm_results = _parse_vlm_json_response(
+                content, assembly, f"{self._provider_name}:{self.model}"
+            )
         except Exception as exc:
+            redact_secret = (
+                ""
+                if self._default_non_secret_key and self._api_key == self._default_non_secret_key
+                else self._api_key
+            )
             _record_warning(
                 context,
-                f"OpenAICompatibleVLMClassifier fallback triggered ({_sanitize_error(exc, self._api_key)})",
+                f"{type(self).__name__} fallback triggered ({_sanitize_error(exc, redact_secret)})",
             )
 
         return _merge_with_fallback(assembly, context, sheet, vlm_results, self.fallback_backend)
+
+
+class OllamaVLMClassifier(OpenAICompatibleVLMClassifier):
+    """Local Ollama multimodal VLM classifier via Ollama's OpenAI-compatible endpoint."""
+
+    _provider_name: str = "ollama"
+    _default_non_secret_key: str = DEFAULT_OLLAMA_API_KEY
+
+    def __init__(
+        self,
+        *,
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout_sec: int = DEFAULT_OLLAMA_TIMEOUT_SEC,
+        keep_alive: Optional[Union[int, float, str]] = None,
+        fallback_backend: Optional[PanelClassifierBackend] = None,
+        transport: Optional[HttpTransport] = None,
+        sheet_size: Tuple[int, int] = (1024, 1024),
+    ) -> None:
+        resolved_key = (
+            api_key.strip()
+            if api_key is not None and api_key.strip()
+            else (os.environ.get("CLO_OLLAMA_API_KEY") or DEFAULT_OLLAMA_API_KEY).strip()
+            or DEFAULT_OLLAMA_API_KEY
+        )
+        resolved_base_url = (
+            base_url
+            or os.environ.get("CLO_OLLAMA_BASE_URL")
+            or DEFAULT_OLLAMA_BASE_URL
+        )
+        resolved_model = (
+            model
+            or os.environ.get("CLO_OLLAMA_MODEL")
+            or DEFAULT_OLLAMA_MODEL
+        )
+        resolved_keep_alive = (
+            keep_alive
+            if keep_alive is not None
+            else _parse_env_keep_alive(os.environ.get("CLO_OLLAMA_KEEP_ALIVE"))
+        )
+        super().__init__(
+            api_key=resolved_key,
+            base_url=resolved_base_url,
+            model=resolved_model,
+            timeout_sec=timeout_sec,
+            keep_alive=resolved_keep_alive,
+            fallback_backend=fallback_backend,
+            transport=transport,
+            sheet_size=sheet_size,
+        )
 
 
 class GeminiVLMClassifier(PanelClassifierBackend):
@@ -466,6 +562,12 @@ def create_vlm_classifier(provider: str, **kwargs: Any) -> PanelClassifierBacken
         return OpenAICompatibleVLMClassifier(**kwargs)
     if norm == "gemini":
         return GeminiVLMClassifier(**kwargs)
+    if norm == "ollama":
+        return OllamaVLMClassifier(**kwargs)
+    if norm == "neural":
+        from core_engine.ml.neural_classifier import NeuralPanelClassifier
+
+        return NeuralPanelClassifier(**kwargs)
     raise ValueError(
-        f"Unknown VLM provider {provider!r}; expected one of: 'rules', 'mock', 'openai', 'gemini'"
+        f"Unknown VLM provider {provider!r}; expected one of: 'rules', 'mock', 'openai', 'gemini', 'ollama', 'neural'"
     )

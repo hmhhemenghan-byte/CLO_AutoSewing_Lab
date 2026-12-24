@@ -2,8 +2,18 @@
 phase0_output/
 clo_runs/
 
-# Active-learning local designer feedback logs
+# Active-learning local designer feedback logs & training datasets
 data/feedback/
+data/datasets/
+
+# Third-party reference clones
+third_party/
+
+# Trained binary ML weights (keep small JSON metadata like training_report.json & panel_role_labels.json trackable)
+models/*.onnx
+models/*.pt
+models/*.pth
+models/*.ckpt
 
 # Python artifacts
 __pycache__/

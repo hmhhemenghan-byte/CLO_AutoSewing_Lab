@@ -28,6 +28,7 @@ from .vlm_interface import (
 )
 from .vlm_providers import (
     GeminiVLMClassifier,
+    OllamaVLMClassifier,
     OpenAICompatibleVLMClassifier,
     create_vlm_classifier,
 )
@@ -42,6 +43,7 @@ def apply_semantics_and_matching(
     roles_path: Optional[Union[str, Path]] = None,
     render_sheet: bool = False,
     overwrite_arrangements: bool = True,
+    run_seam_matching: bool = True,
 ) -> Dict[str, Any]:
     """
     Run panel classification, avatar arrangement mapping, and seam matching
@@ -75,7 +77,11 @@ def apply_semantics_and_matching(
         overwrite_existing=overwrite_arrangements,
     )
 
-    seam_intervals = SeamMatcher().match_assembly(assembly, context)
+    seam_intervals = (
+        SeamMatcher().match_assembly(assembly, context)
+        if run_seam_matching
+        else list(context.seam_intervals)
+    )
 
     return {
         "classifications": classifications,
@@ -91,6 +97,7 @@ __all__ = [
     "GeminiVLMClassifier",
     "GeometryRuleClassifier",
     "MockVLMClassifier",
+    "OllamaVLMClassifier",
     "OpenAICompatibleVLMClassifier",
     "PanelClassification",
     "PanelClassifierBackend",

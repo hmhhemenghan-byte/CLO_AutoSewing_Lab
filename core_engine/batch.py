@@ -4,7 +4,8 @@ Batch processing CLI for running `core_engine.pipeline` over a folder of pattern
 Usage:
     python -m core_engine.batch --input-dir <dir> --output-dir <dir> \
         [--category auto|top|bottom|dress|outerwear|other] \
-        [--vlm-provider rules|mock|openai|gemini] [--recursive] [--no-diagnostic]
+        [--vlm-provider rules|mock|openai|gemini|ollama|neural] \
+        [--seam-scorer rules|sinkhorn|onnx] [--neural] [--recursive] [--no-diagnostic]
 """
 
 import argparse
@@ -13,7 +14,11 @@ from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Sequence, Union
 
-from core_engine.pipeline import run_auto_sewing_pipeline
+from core_engine.pipeline import (
+    VALID_SEAM_SCORERS,
+    VALID_VLM_PROVIDERS,
+    run_auto_sewing_pipeline,
+)
 
 SUPPORTED_EXTENSIONS = (".json", ".dxf", ".svg", ".pdf", ".ai")
 SKIP_SUFFIXES = (
@@ -70,6 +75,7 @@ def run_batch_pipeline(
     *,
     garment_category: str = "auto",
     vlm_provider: str = "rules",
+    seam_scorer: str = "rules",
     recursive: bool = False,
     render_diagnostic: bool = True,
     arrangement_list_path: Optional[Union[str, Path]] = None,
@@ -105,6 +111,7 @@ def run_batch_pipeline(
                 output_dir=stem_dir,
                 garment_category=garment_category,
                 vlm_provider=vlm_provider,
+                seam_scorer=seam_scorer,
                 arrangement_list_path=arrangement_list_path,
                 render_diagnostic=render_diagnostic,
             )
@@ -149,6 +156,7 @@ def run_batch_pipeline(
         "output_dir": str(out_root),
         "garment_category": garment_category,
         "vlm_provider": vlm_provider,
+        "seam_scorer": seam_scorer,
         "recursive": bool(recursive),
         "total_files": len(candidates),
         "succeeded": succeeded,
@@ -182,9 +190,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--vlm-provider",
-        default="rules",
-        choices=("rules", "mock", "openai", "gemini"),
+        default=None,
+        choices=VALID_VLM_PROVIDERS,
         help="Panel classifier backend (default: rules).",
+    )
+    parser.add_argument(
+        "--seam-scorer",
+        default=None,
+        choices=VALID_SEAM_SCORERS,
+        help="Seam matching backend: 'rules' (default), 'sinkhorn', or 'onnx'.",
+    )
+    parser.add_argument(
+        "--neural",
+        action="store_true",
+        help="Enable local Phase 4 neural inference (panel_role.onnx + seam_gnn.onnx).",
     )
     parser.add_argument("--recursive", action="store_true", help="Recurse into subdirectories.")
     parser.add_argument("--no-diagnostic", action="store_true", help="Skip rendering *_diagnostic.png overlays.")
@@ -195,11 +214,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    vlm_provider = args.vlm_provider if args.vlm_provider is not None else ("neural" if args.neural else "rules")
+    seam_scorer = args.seam_scorer if args.seam_scorer is not None else ("onnx" if args.neural else "rules")
     summary = run_batch_pipeline(
         args.input_dir,
         args.output_dir,
         garment_category=args.category,
-        vlm_provider=args.vlm_provider,
+        vlm_provider=vlm_provider,
+        seam_scorer=seam_scorer,
         recursive=args.recursive,
         render_diagnostic=not args.no_diagnostic,
         arrangement_list_path=args.arrangement_list,

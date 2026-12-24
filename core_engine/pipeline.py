@@ -4,7 +4,8 @@ End-to-end auto-sewing pipeline & CLI entrypoint.
 Usage:
     python -m core_engine.pipeline --input <path> --output-dir <dir> \
         [--category auto|top|bottom|dress|outerwear] \
-        [--vlm-provider rules|mock|openai|gemini] [--mock-vlm] \
+        [--vlm-provider rules|mock|openai|gemini|ollama|neural] [--mock-vlm] \
+        [--seam-scorer rules|sinkhorn|onnx] [--neural] \
         [--no-diagnostic] [--no-auto-repair]
 """
 
@@ -17,6 +18,12 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 from core_engine.adapters import CLO3DAdapter
 from core_engine.ingest import ingest_pattern
 from core_engine.ir import AssemblyContext, GarmentAssembly
+from core_engine.ml import (
+    DEFAULT_SEAM_GNN_ONNX_PATH,
+    NeuralPanelClassifier,
+    NeuralSeamMatcher,
+    SinkhornGeometricScorer,
+)
 from core_engine.physics import (
     AvatarProxy,
     audit_assembly_physics,
@@ -31,6 +38,9 @@ from core_engine.semantics import (
     create_vlm_classifier,
     render_assembly_diagnostic,
 )
+
+VALID_VLM_PROVIDERS = ("rules", "mock", "openai", "gemini", "ollama", "neural")
+VALID_SEAM_SCORERS = ("rules", "sinkhorn", "onnx")
 
 
 @dataclass
@@ -62,6 +72,7 @@ def run_auto_sewing_pipeline(
     garment_category: str = "other",
     classifier_backend: Optional[PanelClassifierBackend] = None,
     vlm_provider: Optional[str] = None,
+    seam_scorer: str = "rules",
     arrangement_list_path: Optional[Union[str, Path]] = None,
     render_diagnostic: bool = True,
     auto_repair: bool = True,
@@ -73,9 +84,27 @@ def run_auto_sewing_pipeline(
     if not src_path.exists():
         raise FileNotFoundError(f"Input pattern file not found: {src_path}")
 
+    norm_seam_scorer = (seam_scorer or "rules").strip().lower()
+    if norm_seam_scorer not in VALID_SEAM_SCORERS:
+        raise ValueError(
+            f"Unknown seam_scorer {seam_scorer!r}; expected one of: {', '.join(VALID_SEAM_SCORERS)}"
+        )
+
     resolved_backend = classifier_backend
-    if resolved_backend is None and vlm_provider:
-        resolved_backend = create_vlm_classifier(vlm_provider)
+    effective_provider = (vlm_provider or "").strip().lower() or None
+    if resolved_backend is None and effective_provider:
+        resolved_backend = create_vlm_classifier(effective_provider)
+    elif resolved_backend is not None and effective_provider is None:
+        if isinstance(resolved_backend, NeuralPanelClassifier):
+            effective_provider = "neural"
+        elif isinstance(resolved_backend, MockVLMClassifier):
+            effective_provider = "mock"
+        elif isinstance(resolved_backend, GeometryRuleClassifier):
+            effective_provider = "rules"
+        else:
+            effective_provider = type(resolved_backend).__name__
+    elif effective_provider is None:
+        effective_provider = "rules"
 
     norm_cat = _normalize_category(garment_category)
     ingest_res = ingest_pattern(src_path, garment_category=norm_cat)
@@ -87,7 +116,46 @@ def run_auto_sewing_pipeline(
         context,
         classifier_backend=resolved_backend,
         arrangement_list_path=arrangement_list_path,
+        run_seam_matching=(norm_seam_scorer == "rules"),
     )
+
+    seam_gnn_onnx_used = False
+    seam_gnn_model_path: Optional[str] = None
+    seam_scorer_latency_ms: Optional[float] = None
+    if norm_seam_scorer == "onnx":
+        neural_matcher = NeuralSeamMatcher(fallback_to_sinkhorn=True)
+        neural_matcher.match_assembly(assembly, context, clear_existing=True)
+        seam_gnn_onnx_used = bool(neural_matcher.using_onnx)
+        seam_gnn_model_path = str(DEFAULT_SEAM_GNN_ONNX_PATH) if seam_gnn_onnx_used else None
+        seam_scorer_latency_ms = round(float(neural_matcher.last_latency_ms), 3)
+    elif norm_seam_scorer == "sinkhorn":
+        sinkhorn_matcher = NeuralSeamMatcher(scorer=SinkhornGeometricScorer())
+        sinkhorn_matcher.match_assembly(assembly, context, clear_existing=True)
+        seam_scorer_latency_ms = round(float(sinkhorn_matcher.last_latency_ms), 3)
+
+    panel_role_onnx_used = isinstance(resolved_backend, NeuralPanelClassifier) and bool(
+        resolved_backend.using_onnx
+    )
+    panel_role_model_path = (
+        str(resolved_backend.model_path)
+        if (panel_role_onnx_used and isinstance(resolved_backend, NeuralPanelClassifier) and resolved_backend.model_path)
+        else None
+    )
+    panel_role_latency_ms = (
+        round(float(resolved_backend.last_latency_ms), 3)
+        if (panel_role_onnx_used and isinstance(resolved_backend, NeuralPanelClassifier))
+        else None
+    )
+    neural_models_used: Dict[str, Any] = {
+        "panel_classifier_provider": effective_provider,
+        "panel_role_onnx_used": panel_role_onnx_used,
+        "panel_role_model_path": panel_role_model_path,
+        "panel_role_latency_ms": panel_role_latency_ms,
+        "seam_scorer": norm_seam_scorer,
+        "seam_gnn_onnx_used": seam_gnn_onnx_used,
+        "seam_gnn_model_path": seam_gnn_model_path,
+        "seam_scorer_latency_ms": seam_scorer_latency_ms,
+    }
 
     avatar_proxy = AvatarProxy(arrangement_list_path=arrangement_list_path)
     if auto_repair:
@@ -172,6 +240,7 @@ def run_auto_sewing_pipeline(
         "arrangement_count": arranged_count,
         "confidence_triage": triage,
         "physics_audit": physics_audit,
+        "neural_models_used": neural_models_used,
         "panel_summaries": panel_summaries,
         "warnings": list(context.source_metadata.get("warnings") or []),
         "pattern_json_path": str(pattern_json_path) if pattern_json_path is not None else None,
@@ -224,8 +293,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--vlm-provider",
         default=None,
-        choices=("rules", "mock", "openai", "gemini"),
+        choices=VALID_VLM_PROVIDERS,
         help="Panel semantic classifier backend (default: rules).",
+    )
+    parser.add_argument(
+        "--seam-scorer",
+        default=None,
+        choices=VALID_SEAM_SCORERS,
+        help="Seam matching backend: 'rules' (default), 'sinkhorn', or 'onnx' (EdgeSeamGNN).",
+    )
+    parser.add_argument(
+        "--neural",
+        action="store_true",
+        help="Enable local Phase 4 neural inference (panel_role.onnx + seam_gnn.onnx + 3D physics auto-repair).",
     )
     parser.add_argument(
         "--mock-vlm",
@@ -258,6 +338,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir = Path(args.output_dir) if args.output_dir else input_path.parent
     backend: Optional[PanelClassifierBackend] = None
     vlm_provider: Optional[str] = args.vlm_provider
+    seam_scorer: str = args.seam_scorer if args.seam_scorer is not None else "rules"
+    if args.neural:
+        if vlm_provider is None:
+            vlm_provider = "neural"
+        if args.seam_scorer is None:
+            seam_scorer = "onnx"
     if vlm_provider is None and args.mock_vlm:
         backend = MockVLMClassifier(fallback_backend=GeometryRuleClassifier())
 
@@ -267,6 +353,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         garment_category=args.category,
         classifier_backend=backend,
         vlm_provider=vlm_provider,
+        seam_scorer=seam_scorer,
         arrangement_list_path=args.arrangement_list,
         render_diagnostic=not args.no_diagnostic,
         auto_repair=not args.no_auto_repair,
@@ -282,6 +369,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "panel_count": result.report["panel_count"],
                 "seam_group_count": result.report["seam_group_count"],
                 "confidence_triage": result.report["confidence_triage"],
+                "neural_models_used": result.report["neural_models_used"],
                 "physics_audit": {
                     "enabled": result.report["physics_audit"]["enabled"],
                     "before_score": result.report["physics_audit"]["before_score"],
