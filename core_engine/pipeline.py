@@ -4,7 +4,8 @@ End-to-end auto-sewing pipeline & CLI entrypoint.
 Usage:
     python -m core_engine.pipeline --input <path> --output-dir <dir> \
         [--category auto|top|bottom|dress|outerwear] \
-        [--vlm-provider rules|mock|openai|gemini] [--mock-vlm] [--no-diagnostic]
+        [--vlm-provider rules|mock|openai|gemini] [--mock-vlm] \
+        [--no-diagnostic] [--no-auto-repair]
 """
 
 import argparse
@@ -16,6 +17,11 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 from core_engine.adapters import CLO3DAdapter
 from core_engine.ingest import ingest_pattern
 from core_engine.ir import AssemblyContext, GarmentAssembly
+from core_engine.physics import (
+    AvatarProxy,
+    audit_assembly_physics,
+    auto_repair_assembly,
+)
 from core_engine.semantics import (
     GeometryRuleClassifier,
     MockVLMClassifier,
@@ -58,9 +64,10 @@ def run_auto_sewing_pipeline(
     vlm_provider: Optional[str] = None,
     arrangement_list_path: Optional[Union[str, Path]] = None,
     render_diagnostic: bool = True,
+    auto_repair: bool = True,
 ) -> PipelineOutput:
     """
-    Execute the complete 2D -> IR -> Geometry -> Semantics -> CLO PatternJSON pipeline.
+    Execute the complete 2D -> IR -> Geometry -> Semantics -> Physics Audit/Repair -> CLO PatternJSON pipeline.
     """
     src_path = Path(input_path)
     if not src_path.exists():
@@ -81,6 +88,30 @@ def run_auto_sewing_pipeline(
         classifier_backend=resolved_backend,
         arrangement_list_path=arrangement_list_path,
     )
+
+    avatar_proxy = AvatarProxy(arrangement_list_path=arrangement_list_path)
+    if auto_repair:
+        before_audit, after_audit = auto_repair_assembly(
+            assembly,
+            context,
+            proxy=avatar_proxy,
+        )
+    else:
+        before_audit = audit_assembly_physics(
+            assembly,
+            context,
+            proxy=avatar_proxy,
+        )
+        after_audit = before_audit
+
+    physics_audit: Dict[str, Any] = {
+        "enabled": bool(auto_repair),
+        "before_score": round(float(before_audit.score), 4),
+        "after_score": round(float(after_audit.score), 4),
+        "passed": bool(after_audit.passed),
+        "repairs_applied": list(after_audit.repairs_applied),
+        "remaining_issues": [issue.to_dict() for issue in after_audit.issues],
+    }
 
     triage = compute_confidence_triage(assembly, context)
 
@@ -140,6 +171,7 @@ def run_auto_sewing_pipeline(
         "seam_group_count": len(clo_json.get("SeamLinePairGroupList") or []),
         "arrangement_count": arranged_count,
         "confidence_triage": triage,
+        "physics_audit": physics_audit,
         "panel_summaries": panel_summaries,
         "warnings": list(context.source_metadata.get("warnings") or []),
         "pattern_json_path": str(pattern_json_path) if pattern_json_path is not None else None,
@@ -206,6 +238,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Disable rendering of *_diagnostic.png overlay sheet.",
     )
     parser.add_argument(
+        "--no-auto-repair",
+        action="store_true",
+        help="Disable pre-drape 3D physics auto-repair before emitting CLO PatternJSON (audit still runs).",
+    )
+    parser.add_argument(
         "--arrangement-list",
         default=None,
         help="Optional override path to arrangement_list.json.",
@@ -232,6 +269,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         vlm_provider=vlm_provider,
         arrangement_list_path=args.arrangement_list,
         render_diagnostic=not args.no_diagnostic,
+        auto_repair=not args.no_auto_repair,
     )
     print(
         json.dumps(
@@ -244,6 +282,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "panel_count": result.report["panel_count"],
                 "seam_group_count": result.report["seam_group_count"],
                 "confidence_triage": result.report["confidence_triage"],
+                "physics_audit": {
+                    "enabled": result.report["physics_audit"]["enabled"],
+                    "before_score": result.report["physics_audit"]["before_score"],
+                    "after_score": result.report["physics_audit"]["after_score"],
+                    "passed": result.report["physics_audit"]["passed"],
+                    "repairs_applied_count": len(result.report["physics_audit"]["repairs_applied"]),
+                },
             },
             ensure_ascii=False,
         )

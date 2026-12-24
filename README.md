@@ -13,15 +13,18 @@
 输入源（AAMA/ASTM DXF | CLO 场景 .zpac/.zprj | AI/PDF 矢量版片）
         │
         ▼
-  core_engine/（与具体 3D 软件解耦的核心引擎，Python 3.11+）
-   ├── ingest/     多格式版片解析 → 统一中间表示 GarmentPatternIR
+  core_engine/（与具体 3D 软件解耦的核心引擎，Python 3.12）
+   ├── ingest/     多格式版片解析（CLO JSON / DXF / SVG / PDF / AI）→ 统一中间表示 GarmentPatternIR
    ├── geometry/   拐角 / 刀口 / 省道 / 纱向提取 + M:N 缝合点动态规划切分
-   ├── semantics/  VLM / GNN 版片部位语义识别 + 缝合对匹配 + .arr 锚点映射
-   └── adapters/   输出标准 garment_assembly.json → 驱动各 3D 软件后端
+   ├── semantics/  VLM / 几何规则版片语义识别 + 缝合对匹配 + .arr 锚点映射 + 置信度分级与诊断图
+   ├── physics/    3D 悬垂前物理预检（扭转 / 跨体拉伸 / 法线翻转 / 长度失配）与自动修复引擎
+   ├── ml/         Tier-2 24维边界几何特征提取 + Sinkhorn/ONNX 缝合打分 + 人工修正主动学习数据集
+   └── adapters/   输出无损 CLO PatternJSON 与标准 garment_assembly.json → 驱动各 3D 软件后端
         │
         ▼
   docs/schemas/garment_assembly.schema.json
         │
+        ├──▶ web_ui/（本地离线可视化交互审查与人工微调工作台，纯标准库 HTTP 服务）
         ├──▶ clo_bridge/（CLO 内嵌 Python 3.7 轻量桥接脚本，纯标准库）
         └──▶ 未来扩展：Blender bpy / NvidiaWarp XPBD / Style3D 适配器
 ```
@@ -39,12 +42,20 @@ H:\CLO_AutoSewing_Lab
 │   ├── README.md                            # Phase 0 运行手册（中文）
 │   ├── phase0_probe_scene.py                # Gate 0 & Gate 1a：权限与真实 JSON Schema 探针
 │   └── phase0_test_auto_sew_and_arrange.py  # Gate 1b：双片预拆点 + 摆放 + 缝合 + 模拟端到端测试
-├── core_engine/                             # 软件无关的核心算法骨架（Phase 1 实现）
-│   ├── ir/models.py                         # GarmentAssembly 数据模型与运行时校验
-│   ├── ingest/
-│   ├── geometry/
-│   ├── semantics/
-│   └── adapters/
+├── core_engine/                             # 软件无关的核心算法引擎
+│   ├── ir/                                  # GarmentAssembly 数据模型、扩展上下文与运行时校验
+│   ├── ingest/                              # CLO PatternJSON / DXF / SVG / PDF / AI 解析器
+│   ├── geometry/                            # 曲率 / 刀口 / 省道提取与 M:N 动态规划切分
+│   ├── semantics/                           # 语义分类（规则/VLM）、缝合匹配、110 安排点映射与诊断图
+│   ├── physics/                             # Phase 3: 3D 悬垂前物理预检与自动修复引擎
+│   ├── ml/                                  # Phase 3: 24-D 几何特征、Sinkhorn/ONNX 打分与主动学习日志
+│   ├── adapters/                            # 无损 CLO PatternJSON 与 garment_assembly.json 导出
+│   ├── pipeline.py                          # 单件端到端流水线与 CLI
+│   └── batch.py                             # 多文件批量处理与汇总报告
+├── web_ui/                                  # Phase 3: 本地离线可视化审查与人工微调工作台
+│   ├── server.py                            # 纯标准库 ThreadingHTTPServer (127.0.0.1:8765)
+│   ├── session_store.py                     # 线程安全会话管理、原子回滚与无损导出
+│   └── static/index.html                    # 零外链暗色 CAD SVG 交互界面
 └── data/
     └── arrangement_priors/
         └── default_avatar_roles.json        # 通用服装部位 → 人台安排点先验映射表
@@ -61,15 +72,37 @@ uv sync --python 3.12
 # 运行单元测试
 uv run pytest -v
 
-# 单件自动缝合（支持 .json / .dxf / .svg / .pdf / .ai，自动生成诊断叠加图 *_diagnostic.png）
+# 单件自动缝合（支持 .json / .dxf / .svg / .pdf / .ai，默认开启 3D 悬垂前物理自动修复并生成 *_diagnostic.png）
 uv run python -m core_engine.pipeline --input <版片文件> --output-dir <输出目录> --category auto --vlm-provider rules
+
+# 如需仅做物理审计但不自动改写缝合/安排点，可附加 --no-auto-repair
+uv run python -m core_engine.pipeline --input <版片文件> --output-dir <输出目录> --no-auto-repair
 
 # 批量处理整个文件夹（自动隔离单文件错误并生成 batch_summary.json / batch_summary.md）
 uv run python -m core_engine.batch --input-dir <输入目录> --output-dir <输出目录> --category auto --vlm-provider rules
 
-# 编译检查全部脚本（含 CLO 桥接脚本）
-uv run python -m py_compile clo_bridge/phase0_probe_scene.py clo_bridge/phase0_test_auto_sew_and_arrange.py clo_bridge/phase0_test_import_json_freesew.py clo_bridge/auto_sew_bridge.py clo_bridge/run_auto_sew_in_clo.py core_engine/ir/models.py
+# 启动本地离线交互工作台（支持拖拽/上传版片、可视化审查、110 安排点切换、翻转/删除缝合线与无损导出）
+uv run python -m web_ui.server --port 8765
+
+# 启动工作台并自动预加载指定版片文件
+uv run python -m web_ui.server --port 8765 --open-file <版片文件>
+
+# 编译检查全部脚本（含 core_engine / web_ui / clo_bridge）
+uv run python -m py_compile clo_bridge/phase0_probe_scene.py clo_bridge/phase0_test_auto_sew_and_arrange.py clo_bridge/phase0_test_import_json_freesew.py clo_bridge/auto_sew_bridge.py clo_bridge/run_auto_sew_in_clo.py core_engine/pipeline.py web_ui/server.py
 ```
+
+## Phase 3 核心能力
+
+1. **3D 悬垂前物理预检与自动修复（`core_engine/physics/`）**：
+   - 将 2D 版片按 110 个 CLO 人台安排点参数投影到参数化 3D 人台代理体，自动检测 **缝合扭转（`SEAM_TWIST`）**、**跨体拉伸异常（`SEAM_STRETCH_SPIKE`）**、**版片法线朝内翻转（`PANEL_NORMAL_INVERTED`）**、**非抽褶长度失配（`SEAM_LENGTH_MISMATCH`）** 及 **孤立版片（`ORPHAN_PANEL`）**。
+   - 默认集成在 `core_engine.pipeline`（`CLO3DAdapter().emit` 之前），可在不破坏 CLO 几何无损性的前提下自动翻转扭转缝合线、互换错位左右对称安排点、修正朝内法线，并在 `*_report.json` 中记录 `physics_audit`（`before_score` / `after_score` / `passed` / `repairs_applied` / `remaining_issues`）。可通过 `--no-auto-repair` 关闭自动改写仅保留审计。
+2. **本地离线交互可视化工作台（`web_ui/`）**：
+   - 运行 `uv run python -m web_ui.server --port 8765` 启动纯标准库本地服务（默认仅绑定 `127.0.0.1`，零外部 CDN 依赖）。
+   - 支持上传或加载 `.json/.dxf/.svg/.pdf/.ai` 版片，在可缩放/平移的暗色 CAD SVG 画布中查看轮廓、刀口、省道、纱向与彩色缝合方向箭头；支持人工修改部位语义、在 110 个 CLO 安排点中搜索切换、翻转缝合方向、调整折叠角或删除错误缝合线，并一键导出无损 CLO PatternJSON。
+3. **Tier-2 ML 24-D 特征提取、Sinkhorn/ONNX 打分与主动学习管线（`core_engine/ml/`）**：
+   - `extract_interval_features_24d` 为每段版片边界提取固定顺序的 24 维几何特征，`build_pair_feature_matrix` 构建成对兼容特征张量。
+   - `SinkhornGeometricScorer` 采用带 dustbin 松弛行列的对数域 Sinkhorn-Knopp 最优传输归一化，自然过滤领口/下摆等未缝合边；`OnnxSeamScorer` 支持通过 `onnxruntime` 加载自定义 ONNX 缝合打分模型。
+   - `FeedbackStore` 将版师人工修正前后的差异无损追加到 `data/feedback/corrections.jsonl`（已在 `.gitignore` 中忽略本地数据），并可通过 `export_training_npz` 导出 `(X_pairs, X_edge_a, X_edge_b, y_labels)` 训练数据集。
 
 ## VLM 语义分类配置（可选）
 

@@ -1,0 +1,1917 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CLO Auto-Sewing Workbench — Phase 3 Interactive Inspector</title>
+  <style>
+    :root {
+      --bg-canvas: #0b0f16;
+      --bg-surface: #121824;
+      --bg-elevated: #1a2232;
+      --bg-control: #222c40;
+      --bg-hover: #2a364e;
+      --border: #2c384f;
+      --border-strong: #3d4d6b;
+      --text-primary: #e6edf7;
+      --text-secondary: #98a8c2;
+      --text-muted: #687893;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.16);
+      --high: #22c55e;
+      --high-bg: rgba(34, 197, 94, 0.16);
+      --med: #f59e0b;
+      --med-bg: rgba(245, 158, 11, 0.18);
+      --low: #ef4444;
+      --low-bg: rgba(239, 68, 68, 0.18);
+      --danger: #ef4444;
+      --danger-hover: #dc2626;
+      --radius: 8px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      overflow: hidden;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* Top bar */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border);
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.2px;
+      margin-right: 4px;
+      white-space: nowrap;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #38bdf8, #818cf8);
+      box-shadow: 0 0 10px rgba(56, 189, 248, 0.65);
+    }
+
+    .topbar-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .topbar-spacer {
+      flex: 1 1 auto;
+      min-width: 8px;
+    }
+
+    input[type="text"],
+    input[type="number"],
+    input[type="search"],
+    select {
+      background: var(--bg-control);
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 9px;
+      font-size: 12px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    input:focus, select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+
+    .path-input {
+      width: 240px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      background: var(--bg-control);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 6px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--accent);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: #0369a1;
+    }
+
+    .btn-success {
+      background: #15803d;
+      border-color: #22c55e;
+      color: #ffffff;
+    }
+
+    .btn-success:hover:not(:disabled) {
+      background: #166534;
+    }
+
+    .btn-danger {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.55);
+      color: #fca5a5;
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: var(--danger-hover);
+      color: #ffffff;
+      border-color: var(--danger);
+    }
+
+    .btn-sm {
+      padding: 4px 8px;
+      font-size: 11.5px;
+    }
+
+    .triage-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      border: 1px solid transparent;
+    }
+
+    .pill-high { background: var(--high-bg); color: #86efac; border-color: rgba(34, 197, 94, 0.35); }
+    .pill-medium { background: var(--med-bg); color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); }
+    .pill-low { background: var(--low-bg); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .pill-neutral { background: var(--bg-elevated); color: var(--text-secondary); border-color: var(--border); }
+    .pill-accent { background: var(--accent-soft); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.4); }
+
+    /* Error / status banner */
+    .toast-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 14px;
+      font-size: 12px;
+      font-weight: 500;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .toast-bar.visible { display: flex; }
+    .toast-bar.error { background: rgba(239, 68, 68, 0.16); color: #fecaca; border-color: rgba(239, 68, 68, 0.4); }
+    .toast-bar.info { background: rgba(56, 189, 248, 0.14); color: #bae6fd; border-color: rgba(56, 189, 248, 0.35); }
+    .toast-bar.success { background: rgba(34, 197, 94, 0.15); color: #bbf7d0; border-color: rgba(34, 197, 94, 0.35); }
+
+    /* Workspace split */
+    .workspace {
+      display: flex;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    /* Canvas pane */
+    .canvas-pane {
+      position: relative;
+      flex: 1 1 auto;
+      min-width: 0;
+      background-color: var(--bg-canvas);
+      background-image:
+        radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+      background-size: 24px 24px;
+      overflow: hidden;
+    }
+
+    .canvas-pane.drag-over {
+      outline: 2px dashed var(--accent);
+      outline-offset: -8px;
+    }
+
+    #pattern-svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+      user-select: none;
+    }
+
+    #pattern-svg.panning { cursor: grabbing; }
+
+    .canvas-hud {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      z-index: 10;
+    }
+
+    .canvas-status {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      padding: 5px 10px;
+      background: rgba(18, 24, 36, 0.88);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      pointer-events: none;
+    }
+
+    .empty-state,
+    .loading-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+      z-index: 15;
+    }
+
+    .empty-card {
+      max-width: 440px;
+      padding: 28px 26px;
+      background: rgba(18, 24, 36, 0.94);
+      border: 1px dashed var(--border-strong);
+      border-radius: 12px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+    }
+
+    .empty-card h2 {
+      margin: 0 0 8px 0;
+      font-size: 16px;
+      color: var(--text-primary);
+    }
+
+    .empty-card p {
+      margin: 0 0 16px 0;
+      color: var(--text-secondary);
+      line-height: 1.5;
+    }
+
+    .loading-overlay {
+      background: rgba(11, 15, 22, 0.72);
+      backdrop-filter: blur(2px);
+      display: none;
+    }
+
+    .loading-overlay.visible { display: flex; }
+
+    .spinner {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      border: 3px solid rgba(56, 189, 248, 0.25);
+      border-top-color: var(--accent);
+      animation: spin 0.8s linear infinite;
+      margin-bottom: 10px;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Right inspector drawer */
+    .inspector {
+      width: 370px;
+      min-width: 320px;
+      max-width: 440px;
+      background: var(--bg-surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .tabs {
+      display: flex;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-elevated);
+    }
+
+    .tab-btn {
+      flex: 1 1 50%;
+      padding: 10px 12px;
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: var(--text-secondary);
+      font-weight: 600;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+
+    .tab-btn.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      background: var(--bg-surface);
+    }
+
+    .inspector-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 12px;
+    }
+
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--text-muted);
+      margin: 4px 0 8px 0;
+    }
+
+    .panel-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 185px;
+      overflow-y: auto;
+      margin-bottom: 12px;
+      padding-right: 2px;
+    }
+
+    .panel-chip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 9px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+      text-align: left;
+      color: var(--text-primary);
+    }
+
+    .panel-chip:hover { border-color: var(--border-strong); background: var(--bg-control); }
+    .panel-chip.selected { border-color: var(--accent); background: var(--accent-soft); }
+
+    .panel-chip-meta {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .panel-chip-name {
+      font-weight: 600;
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .panel-chip-sub {
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .editor-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .field-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .segmented {
+      display: flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+
+    .segmented button {
+      flex: 1 1 50%;
+      background: var(--bg-control);
+      color: var(--text-secondary);
+      border: none;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .segmented button.active {
+      background: #0284c7;
+      color: #ffffff;
+    }
+
+    .arr-picker {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .arr-select {
+      width: 100%;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+
+    /* Seams list */
+    .filter-row {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .filter-btn {
+      flex: 1 1 auto;
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .filter-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .seam-card {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px;
+      margin-bottom: 8px;
+      transition: border-color 0.15s ease;
+    }
+
+    .seam-card.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent-soft);
+    }
+
+    .seam-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+      cursor: pointer;
+    }
+
+    .seam-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .seam-swatch {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 28px;
+      height: 20px;
+      padding: 0 5px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      color: #ffffff;
+      font-family: var(--font-mono);
+    }
+
+    .seam-name {
+      font-weight: 600;
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .seam-endpoints {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 8px;
+      margin-bottom: 8px;
+      line-height: 1.45;
+    }
+
+    .seam-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .fold-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 5px;
+    }
+
+    .fold-group label {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .fold-input {
+      width: 58px;
+      padding: 3px 5px;
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+    }
+
+    .muted-note {
+      color: var(--text-muted);
+      font-size: 12px;
+      padding: 12px 4px;
+      text-align: center;
+    }
+
+    /* SVG styles */
+    .panel-outline {
+      fill: rgba(30, 41, 59, 0.72);
+      stroke: #64748b;
+      stroke-width: 2;
+      vector-effect: non-scaling-stroke;
+      transition: fill 0.12s ease, stroke 0.12s ease;
+    }
+
+    .panel-group { cursor: pointer; }
+    .panel-group:hover .panel-outline { fill: rgba(51, 65, 85, 0.85); stroke: #94a3b8; }
+    .panel-group.selected .panel-outline {
+      fill: rgba(14, 116, 144, 0.28);
+      stroke: #38bdf8;
+      stroke-width: 2.8;
+    }
+
+    .internal-line {
+      fill: none;
+      stroke: #94a3b8;
+      stroke-width: 1.3;
+      stroke-dasharray: 5 3;
+      vector-effect: non-scaling-stroke;
+      pointer-events: none;
+    }
+
+    .internal-dart {
+      fill: rgba(239, 68, 68, 0.1);
+      stroke: #f87171;
+      stroke-width: 1.5;
+      vector-effect: non-scaling-stroke;
+      pointer-events: none;
+    }
+
+    .grainline {
+      stroke: #34d399;
+      stroke-width: 1.4;
+      stroke-dasharray: 6 3;
+      vector-effect: non-scaling-stroke;
+      pointer-events: none;
+    }
+
+    .notch-dot {
+      fill: #f59e0b;
+      stroke: #451a03;
+      stroke-width: 1.2;
+      vector-effect: non-scaling-stroke;
+      pointer-events: none;
+    }
+
+    .seam-arc {
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      vector-effect: non-scaling-stroke;
+      cursor: pointer;
+    }
+
+    .seam-connector {
+      fill: none;
+      stroke-dasharray: 6 5;
+      stroke-width: 1.6;
+      opacity: 0.72;
+      vector-effect: non-scaling-stroke;
+      pointer-events: none;
+    }
+
+    .panel-label-text {
+      fill: #e2e8f0;
+      font-family: var(--font-sans);
+      font-weight: 700;
+      pointer-events: none;
+    }
+
+    .panel-sub-text {
+      fill: #94a3b8;
+      font-family: var(--font-mono);
+      pointer-events: none;
+    }
+
+    @media (max-width: 900px) {
+      .workspace { flex-direction: column; }
+      .inspector {
+        width: 100%;
+        max-width: none;
+        min-width: 0;
+        height: 44vh;
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+      .path-input { width: 160px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>CLO Auto-Sewing Workbench</span>
+      </div>
+
+      <div class="topbar-group">
+        <input id="file-upload" type="file" accept=".dxf,.json,.svg,.pdf,.ai" hidden />
+        <button id="btn-upload" class="btn btn-primary" type="button" title="Upload local .dxf / .json / .svg / .pdf / .ai">
+          Upload Pattern
+        </button>
+        <input id="local-path-input" class="path-input" type="text" placeholder="Or enter local pattern file path..." aria-label="Local pattern file path" />
+        <select id="category-select" aria-label="Garment category">
+          <option value="auto">Category: Auto</option>
+          <option value="top">Top</option>
+          <option value="bottom">Bottom</option>
+          <option value="dress">Dress</option>
+          <option value="outerwear">Outerwear</option>
+          <option value="other">Other</option>
+        </select>
+        <button id="btn-load-path" class="btn" type="button">Load</button>
+      </div>
+
+      <div class="topbar-spacer"></div>
+
+      <div id="triage-strip" class="triage-strip" aria-live="polite">
+        <span class="pill pill-neutral">No pattern loaded</span>
+      </div>
+
+      <button id="btn-export" class="btn btn-success" type="button" disabled>
+        Export CLO PatternJSON
+      </button>
+    </header>
+
+    <div id="toast-bar" class="toast-bar" role="alert">
+      <span id="toast-msg"></span>
+      <button id="toast-close" class="btn btn-sm" type="button">Dismiss</button>
+    </div>
+
+    <main class="workspace">
+      <section id="canvas-pane" class="canvas-pane" aria-label="Interactive 2D Pattern Canvas">
+        <div class="canvas-hud">
+          <button id="btn-zoom-in" class="btn btn-sm" type="button" title="Zoom In (+)">+</button>
+          <button id="btn-zoom-out" class="btn btn-sm" type="button" title="Zoom Out (-)">-</button>
+          <button id="btn-fit" class="btn btn-sm" type="button" title="Fit to View (F)">Fit</button>
+          <button id="btn-toggle-labels" class="btn btn-sm" type="button">Labels: On</button>
+          <button id="btn-toggle-connectors" class="btn btn-sm" type="button">Connectors: Selected</button>
+          <button id="btn-toggle-layout" class="btn btn-sm" type="button">Layout: Auto</button>
+        </div>
+
+        <svg id="pattern-svg" xmlns="http://www.w3.org/2000/svg" tabindex="0" aria-label="Garment panels and sewing intervals">
+          <defs>
+            <marker id="arrow-grain" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"></path>
+            </marker>
+          </defs>
+          <g id="viewport-root"></g>
+        </svg>
+
+        <div id="empty-state" class="empty-state">
+          <div class="empty-card">
+            <h2>Inspect &amp; Edit 2D Auto-Sewing Patterns</h2>
+            <p>
+              Upload a <code>.dxf</code>, CLO <code>.json</code>, <code>.svg</code>, <code>.pdf</code>, or <code>.ai</code> file,
+              drag and drop it onto this canvas, or enter a local file path above.
+              Review predicted semantic roles, 110 CLO avatar arrangement anchors, and seam directions before exporting lossless PatternJSON.
+            </p>
+            <button id="btn-empty-upload" class="btn btn-primary" type="button">Choose Pattern File</button>
+          </div>
+        </div>
+
+        <div id="loading-overlay" class="loading-overlay" aria-busy="true">
+          <div class="spinner"></div>
+          <div id="loading-text">Running auto-sewing pipeline...</div>
+        </div>
+
+        <div id="canvas-status" class="canvas-status">Pan: drag &middot; Zoom: scroll &middot; Click panel or seam to inspect</div>
+      </section>
+
+      <aside class="inspector" aria-label="Garment Inspector Drawer">
+        <div class="tabs" role="tablist">
+          <button id="tab-btn-panel" class="tab-btn active" role="tab" aria-selected="true" type="button">
+            Panel (<span id="count-panels">0</span>)
+          </button>
+          <button id="tab-btn-seams" class="tab-btn" role="tab" aria-selected="false" type="button">
+            Seams (<span id="count-seams">0</span>)
+          </button>
+        </div>
+
+        <div class="inspector-body">
+          <!-- Panel Inspector Tab -->
+          <div id="tab-panel" class="tab-pane active" role="tabpanel">
+            <div class="section-title">Panels</div>
+            <div id="panel-list" class="panel-list">
+              <div class="muted-note">Load a pattern to inspect panels.</div>
+            </div>
+
+            <div class="section-title">Selected Panel Properties</div>
+            <div id="panel-editor-empty" class="muted-note">Select a panel on the canvas or list above.</div>
+            <form id="panel-editor-form" class="editor-card" style="display:none;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <div>
+                  <div id="ed-panel-name" style="font-weight:700; font-size:13.5px;"></div>
+                  <div id="ed-panel-id" style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);"></div>
+                </div>
+                <span id="ed-panel-badge" class="pill pill-neutral"></span>
+              </div>
+
+              <div class="field-row">
+                <div class="field">
+                  <label for="ed-role">Semantic Role</label>
+                  <select id="ed-role"></select>
+                </div>
+                <div class="field">
+                  <label for="ed-side">Side</label>
+                  <select id="ed-side">
+                    <option value="left">left</option>
+                    <option value="right">right</option>
+                    <option value="center">center</option>
+                    <option value="unknown">unknown</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field arr-picker">
+                <label for="ed-arr-search">
+                  <span>CLO Avatar Arrangement (.arr)</span>
+                  <span id="ed-arr-count" style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-muted);">110 pts</span>
+                </label>
+                <input id="ed-arr-search" type="search" placeholder="Search 110 CLO points (e.g. Body_Front, Arm_Outside, Neck)..." autocomplete="off" />
+                <select id="ed-arr-select" class="arr-select" size="6" aria-label="Avatar arrangement point"></select>
+              </div>
+
+              <div class="field-row">
+                <div class="field">
+                  <label>Shape Style</label>
+                  <div class="segmented" role="group" aria-label="Shape style">
+                    <button id="btn-style-curved" type="button" class="active" data-style="Curved">Curved</button>
+                    <button id="btn-style-flat" type="button" data-style="Flat">Flat</button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="ed-orientation">Orientation (&deg;)</label>
+                  <input id="ed-orientation" type="number" min="-360" max="360" step="1" value="0" />
+                </div>
+              </div>
+
+              <button id="btn-apply-panel" class="btn btn-primary" type="submit">Apply Panel Changes</button>
+            </form>
+          </div>
+
+          <!-- Seams Inspector Tab -->
+          <div id="tab-seams" class="tab-pane" role="tabpanel">
+            <div class="filter-row">
+              <button class="filter-btn active" data-filter="all" type="button">All</button>
+              <button class="filter-btn" data-filter="review" type="button">Low / Med</button>
+              <button class="filter-btn" data-filter="high" type="button">High</button>
+            </div>
+            <div id="seams-list">
+              <div class="muted-note">Load a pattern to inspect sewing intervals.</div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const SVG_NS = "http://www.w3.org/2000/svg";
+
+      const state = {
+        arrangementPoints: [],
+        session: null,
+        selectedPanelId: null,
+        selectedSeamId: null,
+        activeTab: "panel",
+        seamFilter: "all",
+        showLabels: true,
+        connectorMode: "selected", // "selected" | "all" | "off"
+        layoutMode: "auto", // "auto" | "packed" | "native"
+        selectedStyle: "Curved",
+        busy: false,
+        viewBox: { x: -100, y: -100, w: 800, h: 600 },
+        panning: false,
+        panStart: null,
+      };
+
+      const els = {
+        fileUpload: document.getElementById("file-upload"),
+        btnUpload: document.getElementById("btn-upload"),
+        btnEmptyUpload: document.getElementById("btn-empty-upload"),
+        localPathInput: document.getElementById("local-path-input"),
+        categorySelect: document.getElementById("category-select"),
+        btnLoadPath: document.getElementById("btn-load-path"),
+        btnExport: document.getElementById("btn-export"),
+        triageStrip: document.getElementById("triage-strip"),
+        toastBar: document.getElementById("toast-bar"),
+        toastMsg: document.getElementById("toast-msg"),
+        toastClose: document.getElementById("toast-close"),
+        canvasPane: document.getElementById("canvas-pane"),
+        svg: document.getElementById("pattern-svg"),
+        viewportRoot: document.getElementById("viewport-root"),
+        emptyState: document.getElementById("empty-state"),
+        loadingOverlay: document.getElementById("loading-overlay"),
+        loadingText: document.getElementById("loading-text"),
+        canvasStatus: document.getElementById("canvas-status"),
+        btnZoomIn: document.getElementById("btn-zoom-in"),
+        btnZoomOut: document.getElementById("btn-zoom-out"),
+        btnFit: document.getElementById("btn-fit"),
+        btnToggleLabels: document.getElementById("btn-toggle-labels"),
+        btnToggleConnectors: document.getElementById("btn-toggle-connectors"),
+        btnToggleLayout: document.getElementById("btn-toggle-layout"),
+        tabBtnPanel: document.getElementById("tab-btn-panel"),
+        tabBtnSeams: document.getElementById("tab-btn-seams"),
+        tabPanel: document.getElementById("tab-panel"),
+        tabSeams: document.getElementById("tab-seams"),
+        countPanels: document.getElementById("count-panels"),
+        countSeams: document.getElementById("count-seams"),
+        panelList: document.getElementById("panel-list"),
+        panelEditorEmpty: document.getElementById("panel-editor-empty"),
+        panelEditorForm: document.getElementById("panel-editor-form"),
+        edPanelName: document.getElementById("ed-panel-name"),
+        edPanelId: document.getElementById("ed-panel-id"),
+        edPanelBadge: document.getElementById("ed-panel-badge"),
+        edRole: document.getElementById("ed-role"),
+        edSide: document.getElementById("ed-side"),
+        edArrSearch: document.getElementById("ed-arr-search"),
+        edArrSelect: document.getElementById("ed-arr-select"),
+        edArrCount: document.getElementById("ed-arr-count"),
+        btnStyleCurved: document.getElementById("btn-style-curved"),
+        btnStyleFlat: document.getElementById("btn-style-flat"),
+        edOrientation: document.getElementById("ed-orientation"),
+        btnApplyPanel: document.getElementById("btn-apply-panel"),
+        seamsList: document.getElementById("seams-list"),
+      };
+
+      function showToast(msg, kind) {
+        els.toastMsg.textContent = msg;
+        els.toastBar.className = "toast-bar visible " + (kind || "info");
+      }
+
+      function hideToast() {
+        els.toastBar.className = "toast-bar";
+      }
+
+      function setLoading(isLoading, text) {
+        state.busy = isLoading;
+        els.loadingText.textContent = text || "Working...";
+        els.loadingOverlay.classList.toggle("visible", isLoading);
+        els.btnUpload.disabled = isLoading;
+        els.btnLoadPath.disabled = isLoading;
+        els.btnApplyPanel.disabled = isLoading;
+        els.btnExport.disabled = isLoading || !state.session;
+      }
+
+      async function apiFetch(url, options) {
+        const resp = await fetch(url, options || {});
+        const text = await resp.text();
+        let data = null;
+        try {
+          data = text ? JSON.parse(text) : null;
+        } catch (_e) {
+          data = null;
+        }
+        if (!resp.ok) {
+          const errMsg = (data && data.error) ? data.error : ("HTTP " + resp.status);
+          throw new Error(errMsg);
+        }
+        return data;
+      }
+
+      function svgEl(tag, attrs) {
+        const node = document.createElementNS(SVG_NS, tag);
+        if (attrs) {
+          for (const [k, v] of Object.entries(attrs)) {
+            if (v !== null && v !== undefined) {
+              node.setAttribute(k, String(v));
+            }
+          }
+        }
+        return node;
+      }
+
+      function resolvedLayoutMode() {
+        if (state.layoutMode !== "auto") return state.layoutMode;
+        if (state.session && state.session.view && state.session.view.default_layout) {
+          return state.session.view.default_layout;
+        }
+        return "packed";
+      }
+
+      function panelOffset(panel) {
+        const mode = resolvedLayoutMode();
+        return mode === "packed" ? (panel.packed_offset || [0, 0]) : (panel.native_offset || [0, 0]);
+      }
+
+      function toSvgPoint(pt, off) {
+        // Pattern geometry is Y-up (mm); SVG is Y-down
+        return [pt[0] + off[0], -(pt[1] + off[1])];
+      }
+
+      function pointsToAttr(pts) {
+        return pts.map((p) => p[0].toFixed(2) + "," + p[1].toFixed(2)).join(" ");
+      }
+
+      function setViewBox(vb) {
+        state.viewBox = vb;
+        els.svg.setAttribute(
+          "viewBox",
+          [vb.x.toFixed(2), vb.y.toFixed(2), vb.w.toFixed(2), vb.h.toFixed(2)].join(" ")
+        );
+      }
+
+      function computeSceneBounds() {
+        if (!state.session || !state.session.view || !state.session.view.panels.length) {
+          return { minX: -100, minY: -100, maxX: 700, maxY: 500 };
+        }
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const p of state.session.view.panels) {
+          const off = panelOffset(p);
+          const b = p.bounds;
+          const x0 = b.min_x + off[0];
+          const x1 = b.max_x + off[0];
+          const y0 = -(b.max_y + off[1]);
+          const y1 = -(b.min_y + off[1]);
+          if (x0 < minX) minX = x0;
+          if (x1 > maxX) maxX = x1;
+          if (y0 < minY) minY = y0;
+          if (y1 > maxY) maxY = y1;
+        }
+        if (!Number.isFinite(minX)) return { minX: -100, minY: -100, maxX: 700, maxY: 500 };
+        return { minX, minY, maxX, maxY };
+      }
+
+      function fitCanvas() {
+        const b = computeSceneBounds();
+        const spanW = Math.max(50, b.maxX - b.minX);
+        const spanH = Math.max(50, b.maxY - b.minY);
+        const pad = Math.max(spanW, spanH) * 0.1;
+        setViewBox({
+          x: b.minX - pad,
+          y: b.minY - pad - Math.max(24, spanH * 0.04),
+          w: spanW + pad * 2,
+          h: spanH + pad * 2 + Math.max(24, spanH * 0.04),
+        });
+      }
+
+      function zoomBy(factor, clientX, clientY) {
+        const rect = els.svg.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const vb = state.viewBox;
+        const rx = clientX !== undefined ? (clientX - rect.left) / rect.width : 0.5;
+        const ry = clientY !== undefined ? (clientY - rect.top) / rect.height : 0.5;
+        const newW = Math.max(20, Math.min(40000, vb.w * factor));
+        const newH = Math.max(20, Math.min(40000, vb.h * factor));
+        setViewBox({
+          x: vb.x + (vb.w - newW) * rx,
+          y: vb.y + (vb.h - newH) * ry,
+          w: newW,
+          h: newH,
+        });
+      }
+
+      function setActiveTab(tab) {
+        state.activeTab = tab;
+        const isPanel = tab === "panel";
+        els.tabBtnPanel.classList.toggle("active", isPanel);
+        els.tabBtnPanel.setAttribute("aria-selected", String(isPanel));
+        els.tabBtnSeams.classList.toggle("active", !isPanel);
+        els.tabBtnSeams.setAttribute("aria-selected", String(!isPanel));
+        els.tabPanel.classList.toggle("active", isPanel);
+        els.tabSeams.classList.toggle("active", !isPanel);
+      }
+
+      function renderTriage() {
+        els.triageStrip.textContent = "";
+        if (!state.session) {
+          const sp = document.createElement("span");
+          sp.className = "pill pill-neutral";
+          sp.textContent = "No pattern loaded";
+          els.triageStrip.appendChild(sp);
+          return;
+        }
+        const s = state.session;
+        const t = s.triage || {};
+        const pt = t.panels || { high: 0, medium: 0, low: 0 };
+        const st = t.seams || { high: 0, medium: 0, low: 0 };
+
+        const addPill = (text, cls) => {
+          const el = document.createElement("span");
+          el.className = "pill " + cls;
+          el.textContent = text;
+          els.triageStrip.appendChild(el);
+        };
+
+        addPill(s.source_name + " (r" + s.revision + ")", "pill-neutral");
+        addPill(s.lossless_mode ? "Lossless CLO" : "Synthesized CLO", "pill-accent");
+        addPill("H:" + (pt.high + st.high), "pill-high");
+        addPill("M:" + (pt.medium + st.medium), "pill-medium");
+        addPill("L:" + (pt.low + st.low), "pill-low");
+        addPill(t.needs_manual_review ? "REVIEW NEEDED" : "ALL HIGH", t.needs_manual_review ? "pill-medium" : "pill-high");
+      }
+
+      function populateArrangementOptions(filterText, currentTarget) {
+        const q = (filterText || "").trim().toLowerCase();
+        const filtered = state.arrangementPoints.filter((pt) => {
+          return !q || pt.name.toLowerCase().includes(q);
+        });
+        els.edArrSelect.textContent = "";
+        for (const pt of filtered) {
+          const opt = document.createElement("option");
+          opt.value = pt.name;
+          opt.textContent = pt.name + " (" + pt.shape_style + ")";
+          if (pt.name === currentTarget) opt.selected = true;
+          els.edArrSelect.appendChild(opt);
+        }
+        els.edArrCount.textContent = filtered.length + " / " + state.arrangementPoints.length + " pts";
+      }
+
+      function setShapeStyleUI(style) {
+        state.selectedStyle = style === "Flat" ? "Flat" : "Curved";
+        els.btnStyleCurved.classList.toggle("active", state.selectedStyle === "Curved");
+        els.btnStyleFlat.classList.toggle("active", state.selectedStyle === "Flat");
+      }
+
+      function renderPanelInspector() {
+        els.panelList.textContent = "";
+        if (!state.session) {
+          els.countPanels.textContent = "0";
+          els.panelEditorForm.style.display = "none";
+          els.panelEditorEmpty.style.display = "block";
+          const note = document.createElement("div");
+          note.className = "muted-note";
+          note.textContent = "Load a pattern to inspect panels.";
+          els.panelList.appendChild(note);
+          return;
+        }
+
+        const panels = state.session.view.panels || [];
+        els.countPanels.textContent = String(panels.length);
+
+        for (const p of panels) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "panel-chip" + (p.panel_id === state.selectedPanelId ? " selected" : "");
+          btn.addEventListener("click", () => {
+            state.selectedPanelId = p.panel_id;
+            state.selectedSeamId = null;
+            renderAll();
+          });
+
+          const meta = document.createElement("div");
+          meta.className = "panel-chip-meta";
+          const nm = document.createElement("span");
+          nm.className = "panel-chip-name";
+          nm.textContent = p.name;
+          const sub = document.createElement("span");
+          sub.className = "panel-chip-sub";
+          const arrName = p.arrangement ? p.arrangement.target_point_name : "UNASSIGNED";
+          sub.textContent = p.semantic_role + " (" + p.side + ") -> " + arrName;
+          meta.appendChild(nm);
+          meta.appendChild(sub);
+
+          const badge = document.createElement("span");
+          badge.className = "pill pill-" + p.tier;
+          badge.textContent = p.tier.toUpperCase() + " " + p.confidence.toFixed(2);
+
+          btn.appendChild(meta);
+          btn.appendChild(badge);
+          els.panelList.appendChild(btn);
+        }
+
+        const selected = panels.find((p) => p.panel_id === state.selectedPanelId);
+        if (!selected) {
+          els.panelEditorForm.style.display = "none";
+          els.panelEditorEmpty.style.display = "block";
+          return;
+        }
+
+        els.panelEditorEmpty.style.display = "none";
+        els.panelEditorForm.style.display = "flex";
+        els.edPanelName.textContent = selected.name;
+        els.edPanelId.textContent = "ID: " + selected.panel_id + "  |  Superimpose: " + selected.superimpose_side;
+        els.edPanelBadge.className = "pill pill-" + selected.tier;
+        els.edPanelBadge.textContent = selected.tier.toUpperCase() + " " + selected.confidence.toFixed(2);
+
+        const roles = Array.from(new Set([...(state.session.view.available_roles || []), selected.semantic_role]));
+        roles.sort();
+        els.edRole.textContent = "";
+        for (const r of roles) {
+          const opt = document.createElement("option");
+          opt.value = r;
+          opt.textContent = r;
+          if (r === selected.semantic_role) opt.selected = true;
+          els.edRole.appendChild(opt);
+        }
+
+        els.edSide.value = selected.side || "unknown";
+        const curTarget = selected.arrangement ? selected.arrangement.target_point_name : "";
+        populateArrangementOptions(els.edArrSearch.value, curTarget);
+        setShapeStyleUI(selected.arrangement ? selected.arrangement.shape_style : "Curved");
+        els.edOrientation.value = String(selected.arrangement ? selected.arrangement.orientation_deg : 0);
+      }
+
+      function renderSeamsInspector() {
+        els.seamsList.textContent = "";
+        if (!state.session) {
+          els.countSeams.textContent = "0";
+          const note = document.createElement("div");
+          note.className = "muted-note";
+          note.textContent = "Load a pattern to inspect sewing intervals.";
+          els.seamsList.appendChild(note);
+          return;
+        }
+
+        const allSeams = state.session.view.seams || [];
+        els.countSeams.textContent = String(allSeams.length);
+
+        const filtered = allSeams.filter((s) => {
+          if (state.seamFilter === "review") return s.tier !== "high";
+          if (state.seamFilter === "high") return s.tier === "high";
+          return true;
+        });
+
+        if (!filtered.length) {
+          const note = document.createElement("div");
+          note.className = "muted-note";
+          note.textContent = allSeams.length ? "No seams match this filter." : "No seams in current assembly.";
+          els.seamsList.appendChild(note);
+          return;
+        }
+
+        for (const s of filtered) {
+          const card = document.createElement("div");
+          card.className = "seam-card" + (s.seam_id === state.selectedSeamId ? " selected" : "");
+
+          const head = document.createElement("div");
+          head.className = "seam-card-head";
+          head.addEventListener("click", () => {
+            state.selectedSeamId = s.seam_id;
+            renderAll();
+          });
+
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "seam-title";
+          const sw = document.createElement("span");
+          sw.className = "seam-swatch";
+          sw.style.background = s.color;
+          sw.textContent = s.tag;
+          const nm = document.createElement("span");
+          nm.className = "seam-name";
+          nm.textContent = s.name;
+          titleWrap.appendChild(sw);
+          titleWrap.appendChild(nm);
+
+          const pill = document.createElement("span");
+          pill.className = "pill pill-" + s.tier;
+          pill.textContent = s.tier.toUpperCase() + " " + s.confidence.toFixed(2);
+
+          head.appendChild(titleWrap);
+          head.appendChild(pill);
+
+          const ep = document.createElement("div");
+          ep.className = "seam-endpoints";
+          const d1 = s.first.direction ? "+" : "-";
+          const d2 = s.second.direction ? "+" : "-";
+          ep.textContent =
+            "A: " + s.first.panel_id + " [" + s.first.start_param.toFixed(2) + " -> " + s.first.end_param.toFixed(2) + " " + d1 + "]\n" +
+            "B: " + s.second.panel_id + " [" + s.second.start_param.toFixed(2) + " -> " + s.second.end_param.toFixed(2) + " " + d2 + "]";
+          ep.style.whiteSpace = "pre-wrap";
+
+          const controls = document.createElement("div");
+          controls.className = "seam-controls";
+
+          const flipBtn = document.createElement("button");
+          flipBtn.type = "button";
+          flipBtn.className = "btn btn-sm";
+          flipBtn.textContent = "Flip Direction";
+          flipBtn.disabled = state.busy;
+          flipBtn.addEventListener("click", () => patchSeam(s.seam_id, { flip_second_direction: true }));
+
+          const foldWrap = document.createElement("div");
+          foldWrap.className = "fold-group";
+          const foldLbl = document.createElement("label");
+          foldLbl.textContent = "Fold°";
+          const foldIn = document.createElement("input");
+          foldIn.type = "number";
+          foldIn.min = "0";
+          foldIn.max = "360";
+          foldIn.step = "1";
+          foldIn.value = String(s.fold.angle);
+          foldIn.className = "fold-input";
+          foldIn.setAttribute("aria-label", "Fold angle for " + s.tag);
+          const foldSave = document.createElement("button");
+          foldSave.type = "button";
+          foldSave.className = "btn btn-sm";
+          foldSave.textContent = "Set";
+          foldSave.disabled = state.busy;
+          foldSave.addEventListener("click", () => {
+            const parsedAngle = parseInt(foldIn.value, 10);
+            if (Number.isNaN(parsedAngle) || parsedAngle < 0 || parsedAngle > 360) {
+              showToast("Fold angle must be an integer between 0 and 360.", "error");
+              return;
+            }
+            patchSeam(s.seam_id, { fold_angle: parsedAngle });
+          });
+          foldWrap.appendChild(foldLbl);
+          foldWrap.appendChild(foldIn);
+          foldWrap.appendChild(foldSave);
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-sm btn-danger";
+          delBtn.textContent = "Delete";
+          delBtn.disabled = state.busy;
+          delBtn.addEventListener("click", () => patchSeam(s.seam_id, { delete: true }));
+
+          controls.appendChild(flipBtn);
+          controls.appendChild(foldWrap);
+          controls.appendChild(delBtn);
+
+          card.appendChild(head);
+          card.appendChild(ep);
+          card.appendChild(controls);
+          els.seamsList.appendChild(card);
+        }
+      }
+
+      function renderCanvas() {
+        els.viewportRoot.textContent = "";
+        const hasSession = Boolean(state.session && state.session.view);
+        els.emptyState.style.display = hasSession ? "none" : "flex";
+        els.btnExport.disabled = !hasSession || state.busy;
+        if (!hasSession) return;
+
+        const panels = state.session.view.panels || [];
+        const seams = state.session.view.seams || [];
+        const panelById = new Map();
+        const offsetById = new Map();
+        for (const p of panels) {
+          panelById.set(p.panel_id, p);
+          offsetById.set(p.panel_id, panelOffset(p));
+        }
+
+        // Compute dynamic font size scaled to scene dimensions
+        const sceneBounds = computeSceneBounds();
+        const sceneDiag = Math.hypot(sceneBounds.maxX - sceneBounds.minX, sceneBounds.maxY - sceneBounds.minY);
+        const labelSize = Math.max(9, Math.min(26, sceneDiag * 0.012));
+
+        // Layer 1: Panels (outlines, internal shapes, grainlines, notches, labels)
+        const panelsLayer = svgEl("g", { id: "layer-panels" });
+        for (const p of panels) {
+          const off = offsetById.get(p.panel_id) || [0, 0];
+          const grp = svgEl("g", {
+            class: "panel-group" + (p.panel_id === state.selectedPanelId ? " selected" : ""),
+            "data-panel-id": p.panel_id,
+          });
+          grp.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            state.selectedPanelId = p.panel_id;
+            state.selectedSeamId = null;
+            setActiveTab("panel");
+            renderAll();
+          });
+
+          if (p.outline && p.outline.length >= 2) {
+            const svgPts = p.outline.map((pt) => toSvgPoint(pt, off));
+            grp.appendChild(svgEl("polygon", {
+              class: "panel-outline",
+              points: pointsToAttr(svgPts),
+            }));
+          }
+
+          // Internal shapes / darts / drill holes
+          for (const sh of (p.internal_shapes || [])) {
+            const spts = (sh.points || []).map((pt) => toSvgPoint(pt, off));
+            if (spts.length === 1) {
+              grp.appendChild(svgEl("circle", {
+                cx: spts[0][0].toFixed(2),
+                cy: spts[0][1].toFixed(2),
+                r: (labelSize * 0.3).toFixed(2),
+                fill: "none",
+                stroke: "#f87171",
+                "stroke-width": "1.5",
+                "vector-effect": "non-scaling-stroke",
+              }));
+            } else if (spts.length >= 2) {
+              const tag = sh.is_closed ? "polygon" : "polyline";
+              grp.appendChild(svgEl(tag, {
+                class: sh.kind === "dart" ? "internal-dart" : "internal-line",
+                points: pointsToAttr(spts),
+              }));
+            }
+          }
+
+          // Grainline
+          if (p.grainline) {
+            const g0 = toSvgPoint([p.grainline.start_x, p.grainline.start_y], off);
+            const g1 = toSvgPoint([p.grainline.end_x, p.grainline.end_y], off);
+            grp.appendChild(svgEl("line", {
+              class: "grainline",
+              x1: g0[0].toFixed(2),
+              y1: g0[1].toFixed(2),
+              x2: g1[0].toFixed(2),
+              y2: g1[1].toFixed(2),
+              "marker-end": "url(#arrow-grain)",
+            }));
+          }
+
+          // Notches
+          const notchR = Math.max(2.2, labelSize * 0.24);
+          for (const nt of (p.notches || [])) {
+            const np = toSvgPoint([nt.x, nt.y], off);
+            grp.appendChild(svgEl("circle", {
+              class: "notch-dot",
+              cx: np[0].toFixed(2),
+              cy: np[1].toFixed(2),
+              r: notchR.toFixed(2),
+            }));
+          }
+
+          // Panel label header
+          if (state.showLabels) {
+            const cx = (p.bounds.min_x + p.bounds.max_x) * 0.5 + off[0];
+            const topY = -(p.bounds.max_y + off[1]) - labelSize * 0.9;
+            const title = svgEl("text", {
+              class: "panel-label-text",
+              x: cx.toFixed(2),
+              y: (topY - labelSize * 0.95).toFixed(2),
+              "text-anchor": "middle",
+              "font-size": labelSize.toFixed(1),
+            });
+            title.textContent = p.name + " [" + p.semantic_role + "]";
+            grp.appendChild(title);
+
+            const arrName = p.arrangement ? p.arrangement.target_point_name : "UNASSIGNED";
+            const sub = svgEl("text", {
+              class: "panel-sub-text",
+              x: cx.toFixed(2),
+              y: topY.toFixed(2),
+              "text-anchor": "middle",
+              "font-size": (labelSize * 0.78).toFixed(1),
+            });
+            sub.textContent = arrName;
+            grp.appendChild(sub);
+          }
+
+          panelsLayer.appendChild(grp);
+        }
+        els.viewportRoot.appendChild(panelsLayer);
+
+        // Layer 2: Seam interval arcs & badges
+        const seamsLayer = svgEl("g", { id: "layer-seams" });
+        const connectorsLayer = svgEl("g", { id: "layer-connectors" });
+
+        for (const s of seams) {
+          const isSelected = s.seam_id === state.selectedSeamId;
+          const strokeW = isSelected ? 6.5 : 4.2;
+          const opacity = state.selectedSeamId && !isSelected ? 0.35 : 0.95;
+
+          const drawEndpoint = (ep) => {
+            const off = offsetById.get(ep.panel_id);
+            if (!off || !ep.points || ep.points.length < 2) return null;
+            const svgPts = ep.points.map((pt) => toSvgPoint(pt, off));
+
+            const arc = svgEl("polyline", {
+              class: "seam-arc",
+              points: pointsToAttr(svgPts),
+              stroke: s.color,
+              "stroke-width": strokeW,
+              opacity: opacity,
+              "data-seam-id": s.seam_id,
+            });
+            arc.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              state.selectedSeamId = s.seam_id;
+              setActiveTab("seams");
+              renderAll();
+            });
+            seamsLayer.appendChild(arc);
+
+            // Directional tick at 75% along seam interval to visualize start -> end direction
+            const idxA = Math.max(0, Math.floor((svgPts.length - 1) * 0.65));
+            const idxB = Math.min(svgPts.length - 1, idxA + 1);
+            const pA = svgPts[idxA];
+            const pB = svgPts[idxB];
+            const dx = pB[0] - pA[0];
+            const dy = pB[1] - pA[1];
+            const len = Math.hypot(dx, dy);
+            if (len > 1e-4) {
+              const ux = dx / len;
+              const uy = dy / len;
+              const ah = Math.max(5, labelSize * 0.45);
+              const tip = pB;
+              const left = [tip[0] - ux * ah - uy * ah * 0.55, tip[1] - uy * ah + ux * ah * 0.55];
+              const right = [tip[0] - ux * ah + uy * ah * 0.55, tip[1] - uy * ah - ux * ah * 0.55];
+              seamsLayer.appendChild(svgEl("polygon", {
+                points: pointsToAttr([tip, left, right]),
+                fill: s.color,
+                opacity: opacity,
+                "pointer-events": "none",
+              }));
+            }
+
+            const mid = svgPts[Math.floor(svgPts.length / 2)];
+            if (state.showLabels || isSelected) {
+              const badgeW = labelSize * 1.9;
+              const badgeH = labelSize * 1.15;
+              const bg = svgEl("g", { cursor: "pointer", opacity: opacity });
+              bg.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                state.selectedSeamId = s.seam_id;
+                setActiveTab("seams");
+                renderAll();
+              });
+              bg.appendChild(svgEl("rect", {
+                x: (mid[0] - badgeW / 2).toFixed(2),
+                y: (mid[1] - badgeH / 2).toFixed(2),
+                width: badgeW.toFixed(2),
+                height: badgeH.toFixed(2),
+                rx: (badgeH * 0.3).toFixed(2),
+                fill: s.color,
+                stroke: isSelected ? "#ffffff" : "#0b0f16",
+                "stroke-width": isSelected ? "2" : "1",
+                "vector-effect": "non-scaling-stroke",
+              }));
+              const txt = svgEl("text", {
+                x: mid[0].toFixed(2),
+                y: (mid[1] + labelSize * 0.32).toFixed(2),
+                "text-anchor": "middle",
+                fill: "#ffffff",
+                "font-size": (labelSize * 0.72).toFixed(1),
+                "font-weight": "700",
+                "font-family": "var(--font-mono)",
+              });
+              txt.textContent = s.tag;
+              bg.appendChild(txt);
+              seamsLayer.appendChild(bg);
+            }
+            return mid;
+          };
+
+          const m1 = drawEndpoint(s.first);
+          const m2 = drawEndpoint(s.second);
+          if (
+            m1 && m2 &&
+            (state.connectorMode === "all" || (state.connectorMode === "selected" && isSelected))
+          ) {
+            const mx = (m1[0] + m2[0]) * 0.5;
+            const my = (m1[1] + m2[1]) * 0.5 - Math.hypot(m2[0] - m1[0], m2[1] - m1[1]) * 0.14;
+            connectorsLayer.appendChild(svgEl("path", {
+              class: "seam-connector",
+              d: "M " + m1[0].toFixed(2) + " " + m1[1].toFixed(2) +
+                 " Q " + mx.toFixed(2) + " " + my.toFixed(2) +
+                 " " + m2[0].toFixed(2) + " " + m2[1].toFixed(2),
+              stroke: s.color,
+            }));
+          }
+        }
+
+        els.viewportRoot.appendChild(connectorsLayer);
+        els.viewportRoot.appendChild(seamsLayer);
+
+        els.canvasStatus.textContent =
+          state.session.source_name + "  |  " +
+          panels.length + " panels, " + seams.length + " seams  |  Layout: " + resolvedLayoutMode() +
+          "  |  Pan: drag, Zoom: wheel";
+      }
+
+      function renderAll() {
+        renderTriage();
+        renderPanelInspector();
+        renderSeamsInspector();
+        renderCanvas();
+      }
+
+      function applySession(payload, shouldFit) {
+        state.session = payload;
+        const panels = (payload.view && payload.view.panels) || [];
+        const seams = (payload.view && payload.view.seams) || [];
+        if (state.selectedPanelId && !panels.some((p) => p.panel_id === state.selectedPanelId)) {
+          state.selectedPanelId = null;
+        }
+        if (!state.selectedPanelId && panels.length > 0) {
+          state.selectedPanelId = panels[0].panel_id;
+        }
+        if (state.selectedSeamId && !seams.some((s) => s.seam_id === state.selectedSeamId)) {
+          state.selectedSeamId = null;
+        }
+        renderAll();
+        if (shouldFit) fitCanvas();
+      }
+
+      async function analyzeFilePath(filePath) {
+        if (!filePath || !filePath.trim()) {
+          showToast("Please enter a local pattern file path.", "error");
+          return;
+        }
+        hideToast();
+        setLoading(true, "Analyzing " + filePath.trim() + "...");
+        try {
+          const data = await apiFetch("/api/analyze", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              file_path: filePath.trim(),
+              category: els.categorySelect.value,
+            }),
+          });
+          applySession(data, true);
+          showToast("Loaded " + data.source_name + " (" + data.summary.panel_count + " panels, " + data.summary.seam_interval_count + " seams).", "success");
+        } catch (err) {
+          showToast(err.message || "Failed to load pattern file.", "error");
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      async function analyzeUploadedFile(file) {
+        if (!file) return;
+        hideToast();
+        setLoading(true, "Uploading & analyzing " + file.name + "...");
+        try {
+          const buf = await file.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = "";
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+          }
+          const b64 = btoa(binary);
+          const data = await apiFetch("/api/analyze", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              filename: file.name,
+              content_base64: b64,
+              category: els.categorySelect.value,
+            }),
+          });
+          applySession(data, true);
+          showToast("Loaded " + data.source_name + " (" + data.summary.panel_count + " panels, " + data.summary.seam_interval_count + " seams).", "success");
+        } catch (err) {
+          showToast(err.message || "Failed to upload pattern file.", "error");
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      async function patchPanel(panelId, body) {
+        if (!state.session) return;
+        hideToast();
+        setLoading(true, "Updating panel " + panelId + "...");
+        try {
+          const url = "/api/sessions/" + encodeURIComponent(state.session.session_id) + "/panels/" + encodeURIComponent(panelId);
+          const data = await apiFetch(url, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          applySession(data, false);
+          showToast("Updated panel " + panelId + " and re-emitted CLO PatternJSON (rev " + data.revision + ").", "success");
+        } catch (err) {
+          showToast(err.message || "Failed to update panel.", "error");
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      async function patchSeam(seamId, body) {
+        if (!state.session) return;
+        hideToast();
+        setLoading(true, "Updating seam " + seamId + "...");
+        try {
+          const url = "/api/sessions/" + encodeURIComponent(state.session.session_id) + "/seams/" + encodeURIComponent(seamId);
+          const data = await apiFetch(url, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          applySession(data, false);
+          const verb = body.delete ? "Deleted seam " : "Updated seam ";
+          showToast(verb + seamId + " (rev " + data.revision + ").", "success");
+        } catch (err) {
+          showToast(err.message || "Failed to update seam.", "error");
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      // Wire controls
+      els.toastClose.addEventListener("click", hideToast);
+      els.btnUpload.addEventListener("click", () => els.fileUpload.click());
+      els.btnEmptyUpload.addEventListener("click", () => els.fileUpload.click());
+      els.fileUpload.addEventListener("change", () => {
+        if (els.fileUpload.files && els.fileUpload.files[0]) {
+          analyzeUploadedFile(els.fileUpload.files[0]);
+          els.fileUpload.value = "";
+        }
+      });
+
+      els.btnLoadPath.addEventListener("click", () => analyzeFilePath(els.localPathInput.value));
+      els.localPathInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          analyzeFilePath(els.localPathInput.value);
+        }
+      });
+
+      els.btnExport.addEventListener("click", () => {
+        if (!state.session) return;
+        const url = "/api/sessions/" + encodeURIComponent(state.session.session_id) + "/export/clo-json";
+        window.location.href = url;
+      });
+
+      // Drag and drop on canvas
+      els.canvasPane.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        els.canvasPane.classList.add("drag-over");
+      });
+      els.canvasPane.addEventListener("dragleave", () => els.canvasPane.classList.remove("drag-over"));
+      els.canvasPane.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        els.canvasPane.classList.remove("drag-over");
+        if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0]) {
+          analyzeUploadedFile(ev.dataTransfer.files[0]);
+        }
+      });
+
+      // Canvas pan & zoom
+      els.svg.addEventListener("wheel", (ev) => {
+        if (!state.session) return;
+        ev.preventDefault();
+        zoomBy(ev.deltaY > 0 ? 1.14 : 0.88, ev.clientX, ev.clientY);
+      }, { passive: false });
+
+      els.svg.addEventListener("mousedown", (ev) => {
+        if (ev.button !== 0 || !state.session) return;
+        state.panning = true;
+        els.svg.classList.add("panning");
+        state.panStart = { x: ev.clientX, y: ev.clientY, vb: { ...state.viewBox } };
+      });
+
+      window.addEventListener("mousemove", (ev) => {
+        if (!state.panning || !state.panStart) return;
+        const rect = els.svg.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const dx = (ev.clientX - state.panStart.x) * (state.panStart.vb.w / rect.width);
+        const dy = (ev.clientY - state.panStart.y) * (state.panStart.vb.h / rect.height);
+        setViewBox({
+          x: state.panStart.vb.x - dx,
+          y: state.panStart.vb.y - dy,
+          w: state.panStart.vb.w,
+          h: state.panStart.vb.h,
+        });
+      });
+
+      window.addEventListener("mouseup", () => {
+        if (state.panning) {
+          state.panning = false;
+          state.panStart = null;
+          els.svg.classList.remove("panning");
+        }
+      });
+
+      els.svg.addEventListener("click", () => {
+        state.selectedSeamId = null;
+        renderAll();
+      });
+
+      // HUD buttons
+      els.btnZoomIn.addEventListener("click", () => zoomBy(0.8));
+      els.btnZoomOut.addEventListener("click", () => zoomBy(1.25));
+      els.btnFit.addEventListener("click", fitCanvas);
+
+      els.btnToggleLabels.addEventListener("click", () => {
+        state.showLabels = !state.showLabels;
+        els.btnToggleLabels.textContent = "Labels: " + (state.showLabels ? "On" : "Off");
+        renderCanvas();
+      });
+
+      els.btnToggleConnectors.addEventListener("click", () => {
+        const order = ["selected", "all", "off"];
+        state.connectorMode = order[(order.indexOf(state.connectorMode) + 1) % order.length];
+        const label = state.connectorMode[0].toUpperCase() + state.connectorMode.slice(1);
+        els.btnToggleConnectors.textContent = "Connectors: " + label;
+        renderCanvas();
+      });
+
+      els.btnToggleLayout.addEventListener("click", () => {
+        const order = ["auto", "packed", "native"];
+        state.layoutMode = order[(order.indexOf(state.layoutMode) + 1) % order.length];
+        const label = state.layoutMode[0].toUpperCase() + state.layoutMode.slice(1);
+        els.btnToggleLayout.textContent = "Layout: " + label;
+        renderCanvas();
+        fitCanvas();
+      });
+
+      // Tabs & filters
+      els.tabBtnPanel.addEventListener("click", () => setActiveTab("panel"));
+      els.tabBtnSeams.addEventListener("click", () => setActiveTab("seams"));
+
+      document.querySelectorAll(".filter-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.seamFilter = btn.getAttribute("data-filter") || "all";
+          document.querySelectorAll(".filter-btn").forEach((b) => b.classList.toggle("active", b === btn));
+          renderSeamsInspector();
+        });
+      });
+
+      // Panel editor controls
+      els.edArrSearch.addEventListener("input", () => {
+        const current = els.edArrSelect.value;
+        populateArrangementOptions(els.edArrSearch.value, current);
+      });
+
+      els.btnStyleCurved.addEventListener("click", () => setShapeStyleUI("Curved"));
+      els.btnStyleFlat.addEventListener("click", () => setShapeStyleUI("Flat"));
+
+      els.panelEditorForm.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        if (!state.session || !state.selectedPanelId) return;
+        const ori = parseInt(els.edOrientation.value, 10);
+        if (Number.isNaN(ori) || ori < -360 || ori > 360) {
+          showToast("Orientation must be an integer between -360 and 360.", "error");
+          return;
+        }
+        const payload = {
+          semantic_role: els.edRole.value,
+          side: els.edSide.value,
+          shape_style: state.selectedStyle,
+          orientation_deg: ori,
+        };
+        if (els.edArrSelect.value) {
+          payload.target_point_name = els.edArrSelect.value;
+        }
+        patchPanel(state.selectedPanelId, payload);
+      });
+
+      // Keyboard shortcuts when not editing inputs
+      window.addEventListener("keydown", (ev) => {
+        const tag = (document.activeElement && document.activeElement.tagName || "").toLowerCase();
+        if (tag === "input" || tag === "select" || tag === "textarea") return;
+        if (ev.key === "+" || ev.key === "=") zoomBy(0.82);
+        else if (ev.key === "-") zoomBy(1.22);
+        else if (ev.key === "0" || ev.key === "f" || ev.key === "F") fitCanvas();
+        else if (ev.key === "Escape") {
+          state.selectedSeamId = null;
+          renderAll();
+        }
+      });
+
+      // Bootstrap: load 110 arrangement points + optional preloaded session
+      async function bootstrap() {
+        try {
+          const ptsData = await apiFetch("/api/arrangement-points");
+          state.arrangementPoints = ptsData.points || [];
+          populateArrangementOptions("", "");
+
+          const params = new URLSearchParams(window.location.search);
+          let initialId = params.get("session");
+          if (!initialId) {
+            const health = await apiFetch("/api/health");
+            initialId = health && health.initial_session_id;
+          }
+          if (initialId) {
+            setLoading(true, "Loading session " + initialId + "...");
+            const sessionData = await apiFetch("/api/sessions/" + encodeURIComponent(initialId));
+            applySession(sessionData, true);
+            setLoading(false);
+          }
+        } catch (err) {
+          setLoading(false);
+          showToast("Initialization warning: " + (err.message || err), "error");
+        }
+      }
+
+      bootstrap();
+    })();
+  </script>
+</body>
+</html>

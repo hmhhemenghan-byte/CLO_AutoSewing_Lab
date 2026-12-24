@@ -2,6 +2,9 @@
 phase0_output/
 clo_runs/
 
+# Active-learning local designer feedback logs
+data/feedback/
+
 # Python artifacts
 __pycache__/
 *.py[cod]
