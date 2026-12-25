@@ -45,12 +45,16 @@ H:\CLO_AutoSewing_Lab
 │   └── schemas/
 │       └── garment_assembly.schema.json     # 解耦中间协议（JSON Schema 2020-12）
 ├── clo_bridge/                              # 严格 Python 3.7.9 纯标准库（不依赖 core_engine / web_ui）
-│   ├── README.md                            # Phase 0 运行手册（中文）
+│   ├── README.md                            # Phase 0 与 Live-Sync 运行手册（中文）
 │   ├── auto_sew_bridge.py                   # 场景导出/回导/回滚、配置读取与外部核心引擎子进程调度
+│   ├── live_sync_bridge.py                  # Web UI ↔ CLO 文件夹监听/队列消费/备份回滚桥接
 │   ├── run_auto_sew_in_clo.py               # CLO 3D 拖入式一键自动缝合入口（读取 autosew_config.json 与环境变量）
+│   ├── run_live_sync_in_clo.py              # CLO 3D 拖入式 Live-Sync 收件箱同步入口
 │   ├── phase0_probe_scene.py                # Gate 0 & Gate 1a：权限与真实 JSON Schema 探针
 │   ├── phase0_test_auto_sew_and_arrange.py  # Gate 1b：双片预拆点 + 摆放 + 缝合 + 模拟端到端测试
 │   └── phase0_test_import_json_freesew.py   # FreeSew PatternJSON 导入测试
+├── scripts/
+│   └── build_release.py                     # 独立可分发压缩包构建、清单 SHA-256 与自检工具
 ├── core_engine/                             # 软件无关的核心算法引擎
 │   ├── ir/                                  # GarmentAssembly 数据模型、扩展上下文与运行时校验
 │   ├── ingest/                              # CLO PatternJSON / DXF / SVG / PDF / AI 解析器
@@ -274,6 +278,24 @@ autosew retrain --mode full --epochs 25
 | `GET /api/ml/retrain/<job_id>` | 查询重训任务状态（`queued \| running \| succeeded \| skipped \| failed`）与指标 |
 | `GET /api/ml/status` | 查询 `feedback_record_count`、ONNX 权重存在状态、`training_report` 摘要及最近重训任务 |
 | `GET /api/config` & `PUT /api/config` | 读取与按白名单更新持久化 `autosew_config.json`（自动同步 `mode` 联动字段，非法键返回 `400 Bad Request`） |
+
+## Phase 6 升级能力（Set-Transformer、3D XPBD 预悬垂、Web UI v2、Live-Sync 与分发打包）
+
+1. **全衣上下文 Set-Transformer 与热启动增量微调（`core_engine/ml/`）**：
+   - `PanelRoleNet` 升级为跨版片无位置编码 Set-Transformer（保持 `(N, 48) -> (N, 15)` ONNX 契约不变），结合 `M-E.GarmentCodeData` 多边合并增强与扩展数据集训练；同时导出 `.onnx` 推理权重与 `.pt` 基础检查点，使 `retrain_from_feedback(mode="feedback")` 支持从基础 `.pt` 热启动增量微调（同时在无 `.pt` 时保留生产保护机制）。
+2. **向量化 3D XPBD 预悬垂仿真校验（`core_engine/physics/xpbd_drape.py`）**：
+   - 对 2D 版片做轮廓一致三角剖分，结合 110 点人台代理胶囊体碰撞与缝合线弹簧约束执行全向量化 NumPy XPBD 预悬垂，确定性检测 `DRAPE_EXPLOSION`、`BODY_CLIPPING`、`SEAM_STRAIN_SPIKE` 与 `GRAVITY_DROP`，并联动 `auto_repair_assembly` 在导入 CLO 前自动修复。
+3. **Web UI v2 交互工作台（`web_ui/`）**：
+   - 新增零外链离线 3D 预悬垂视口（`GET/POST /api/sessions/<id>/preview-3d`）、2D 缝合区间 `[fStart, fEnd]` 交互拖拽/数值编辑与新增缝合线（`POST /api/sessions/<id>/seams`）、批量处理面板（`POST /api/batch`、`GET /api/batch`），以及无 `torch` 环境下的只读推理优雅降级。
+4. **CLO Live-Sync 实时同步桥接（`clo_bridge/live_sync_bridge.py` & `run_live_sync_in_clo.py`）**：
+   - Web UI v2 点击 **`Push to CLO 3D`**（`POST /api/sessions/<id>/push-to-clo`）原子投递 `.pattern.json` 与 `.job.json` 至 `clo_live_sync/inbox/`（支持 `CLO_AUTOSEW_BRIDGE_DIR`）；CLO 内拖入 `clo_bridge/run_live_sync_in_clo.py` 即可按时间序消费队列、自动备份当前场景并在失败时回滚、输出 `processed/<job_id>.ack.json` 与 `heartbeat.json`（严格保持 Python 3.7.9 纯标准库与路径穿越隔离）。
+5. **独立分发包构建器（`scripts/build_release.py`）**：
+   - 一键打包可离线分发目录与 `.zip`（内置 `QUICKSTART_DESIGNER.md`、`RELEASE_MANIFEST.json` 全量 SHA-256 校验与 Python 3.7.9 AST 自检，自动剔除 `.venv/`、`.git/`、`data/datasets/`、`data/feedback/`、`clo_runs/`、`clo_live_sync/`）：
+     ```powershell
+     uv run python scripts/build_release.py --output-dir dist --version 0.6.0
+     # 可选：同时附带 .pt 训练检查点
+     uv run python scripts/build_release.py --output-dir dist --version 0.6.0 --include-checkpoints
+     ```
 
 ## 外部 VLM 提供方环境变量（可选）
 

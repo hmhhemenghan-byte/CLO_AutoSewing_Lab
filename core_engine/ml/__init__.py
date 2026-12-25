@@ -41,6 +41,7 @@ from .retrain import (
     RetrainInProgressError,
     RetrainJobManager,
     reconstruct_panel_pair_graphs_from_records,
+    reconstruct_panel_role_examples_from_records,
     retrain_from_feedback,
 )
 from .scorer import OnnxSeamScorer, SeamScorer, SinkhornGeometricScorer
@@ -80,5 +81,6 @@ __all__ = [
     "RetrainInProgressError",
     "RetrainJobManager",
     "reconstruct_panel_pair_graphs_from_records",
+    "reconstruct_panel_role_examples_from_records",
     "retrain_from_feedback",
 ]

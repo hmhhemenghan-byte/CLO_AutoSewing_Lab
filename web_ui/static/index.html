@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CLO Auto-Sewing Workbench — Phase 3 Interactive Inspector</title>
+  <title>CLO Auto-Sewing Workbench — Interactive 2D/3D Inspector</title>
   <style>
     :root {
       --bg-canvas: #0b0f16;
@@ -788,6 +788,151 @@
       pointer-events: none;
     }
 
+    /* Phase 6: 2D / 3D Split Viewport & Interactive Seam Handles */
+    .canvas-pane {
+      display: flex;
+      flex-direction: row;
+    }
+
+    .viewport-2d-wrap,
+    .viewport-3d-wrap {
+      position: relative;
+      flex: 1 1 50%;
+      min-width: 0;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    .viewport-3d-wrap {
+      display: none;
+      background: radial-gradient(circle at 50% 35%, #162033 0%, #090d14 100%);
+      border-left: 1px solid var(--border);
+    }
+
+    .canvas-pane.mode-2d .viewport-2d-wrap { display: block; flex: 1 1 100%; }
+    .canvas-pane.mode-2d .viewport-3d-wrap { display: none; }
+    .canvas-pane.mode-3d .viewport-2d-wrap { display: none; }
+    .canvas-pane.mode-3d .viewport-3d-wrap { display: block; flex: 1 1 100%; border-left: none; }
+    .canvas-pane.mode-split .viewport-2d-wrap { display: block; flex: 1 1 50%; }
+    .canvas-pane.mode-split .viewport-3d-wrap { display: block; flex: 1 1 50%; }
+
+    #viewport-3d {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+      user-select: none;
+    }
+
+    #viewport-3d.orbiting { cursor: grabbing; }
+
+    .hud-3d {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      z-index: 10;
+    }
+
+    .hud-view-toggle {
+      display: inline-flex;
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--bg-surface);
+    }
+
+    .hud-view-toggle button {
+      border: none;
+      border-right: 1px solid var(--border);
+      border-radius: 0;
+      padding: 4px 9px;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: var(--bg-control);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .hud-view-toggle button:last-child { border-right: none; }
+    .hud-view-toggle button.active {
+      background: #0284c7;
+      color: #ffffff;
+    }
+
+    .status-3d {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      right: 12px;
+      padding: 5px 10px;
+      background: rgba(18, 24, 36, 0.9);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      pointer-events: none;
+    }
+
+    .seam-handle {
+      cursor: ew-resize;
+      vector-effect: non-scaling-stroke;
+    }
+
+    .seam-range-grid {
+      display: grid;
+      grid-template-columns: auto 1fr 1fr auto;
+      gap: 4px;
+      align-items: center;
+      margin-bottom: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    .seam-range-input {
+      width: 64px;
+      padding: 3px 5px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+    }
+
+    .add-seam-panel {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 9px;
+      margin-bottom: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .batch-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+      margin-top: 8px;
+    }
+
+    .batch-table th,
+    .batch-table td {
+      border-bottom: 1px solid var(--border);
+      padding: 5px 4px;
+      text-align: left;
+      vertical-align: middle;
+    }
+
+    .batch-table th {
+      color: var(--text-muted);
+      font-weight: 700;
+      text-transform: uppercase;
+      font-size: 10px;
+    }
+
     @media (max-width: 900px) {
       .workspace { flex-direction: column; }
       .inspector {
@@ -845,6 +990,10 @@
         <span class="pill pill-neutral">No pattern loaded</span>
       </div>
 
+      <span id="clo-sync-badge" class="pill pill-neutral" title="CLO 3D Live-Sync Bridge Status">CLO Sync: Checking...</span>
+      <button id="btn-push-clo" class="btn btn-primary" type="button" disabled title="Push lossless PatternJSON to CLO 3D Live-Sync inbox">
+        Push to CLO 3D
+      </button>
       <button id="btn-export" class="btn btn-success" type="button" disabled>
         Export CLO PatternJSON
       </button>
@@ -856,8 +1005,13 @@
     </div>
 
     <main class="workspace">
-      <section id="canvas-pane" class="canvas-pane" aria-label="Interactive 2D Pattern Canvas">
+      <section id="canvas-pane" class="canvas-pane mode-2d" aria-label="Interactive 2D/3D Pattern Canvas">
         <div class="canvas-hud">
+          <div class="hud-view-toggle" role="group" aria-label="Viewport mode">
+            <button id="btn-view-2d" class="active" type="button">2D Pattern</button>
+            <button id="btn-view-3d" type="button">3D Pre-Drape</button>
+            <button id="btn-view-split" type="button">Split 2D/3D</button>
+          </div>
           <button id="btn-zoom-in" class="btn btn-sm" type="button" title="Zoom In (+)">+</button>
           <button id="btn-zoom-out" class="btn btn-sm" type="button" title="Zoom Out (-)">-</button>
           <button id="btn-fit" class="btn btn-sm" type="button" title="Fit to View (F)">Fit</button>
@@ -866,14 +1020,31 @@
           <button id="btn-toggle-layout" class="btn btn-sm" type="button">Layout: Auto</button>
         </div>
 
-        <svg id="pattern-svg" xmlns="http://www.w3.org/2000/svg" tabindex="0" aria-label="Garment panels and sewing intervals">
-          <defs>
-            <marker id="arrow-grain" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"></path>
-            </marker>
-          </defs>
-          <g id="viewport-root"></g>
-        </svg>
+        <div id="pane-2d" class="viewport-2d-wrap">
+          <svg id="pattern-svg" xmlns="http://www.w3.org/2000/svg" tabindex="0" aria-label="Garment panels and sewing intervals">
+            <defs>
+              <marker id="arrow-grain" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"></path>
+              </marker>
+            </defs>
+            <g id="viewport-root"></g>
+          </svg>
+          <div id="canvas-status" class="canvas-status">Pan: drag &middot; Zoom: scroll &middot; Click panel or seam to inspect</div>
+        </div>
+
+        <div id="pane-3d" class="viewport-3d-wrap" aria-label="3D Pre-Drape Viewport">
+          <div class="hud-3d">
+            <label class="chk-inline" title="Enable gravity in 3D pre-drape preview">
+              <input id="chk-3d-gravity" type="checkbox" checked />
+              <span>Gravity</span>
+            </label>
+            <input id="in-3d-steps" class="seam-range-input" type="number" min="0" max="200" step="1" value="24" aria-label="3D simulation steps" title="XPBD simulation steps (0..200)" />
+            <button id="btn-3d-refresh" class="btn btn-sm btn-primary" type="button">Simulate 3D</button>
+            <button id="btn-3d-reset" class="btn btn-sm" type="button">Reset Camera</button>
+          </div>
+          <canvas id="viewport-3d" aria-label="Offline 3D XPBD Cloth Pre-Drape Preview"></canvas>
+          <div id="viewport-3d-stats" class="status-3d">Orbit: drag &middot; Zoom: wheel &middot; Switch to 3D Pre-Drape to simulate</div>
+        </div>
 
         <div id="empty-state" class="empty-state">
           <div class="empty-card">
@@ -891,8 +1062,6 @@
           <div class="spinner"></div>
           <div id="loading-text">Running auto-sewing pipeline...</div>
         </div>
-
-        <div id="canvas-status" class="canvas-status">Pan: drag &middot; Zoom: scroll &middot; Click panel or seam to inspect</div>
       </section>
 
       <aside class="inspector" aria-label="Garment Inspector Drawer">
@@ -902,6 +1071,9 @@
           </button>
           <button id="tab-btn-seams" class="tab-btn" role="tab" aria-selected="false" type="button">
             Seams (<span id="count-seams">0</span>)
+          </button>
+          <button id="tab-btn-batch" class="tab-btn" role="tab" aria-selected="false" type="button">
+            Batch
           </button>
         </div>
 
@@ -969,6 +1141,54 @@
 
           <!-- Seams Inspector Tab -->
           <div id="tab-seams" class="tab-pane" role="tabpanel">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:8px;">
+              <button id="btn-toggle-add-seam" class="btn btn-sm btn-primary" type="button">+ Add New Seam</button>
+              <button id="btn-pick-seam-points" class="btn btn-sm" type="button" title="Pick start/end intervals on 2D canvas">Pick on 2D Canvas</button>
+            </div>
+
+            <form id="add-seam-form" class="add-seam-panel" style="display:none;">
+              <div class="section-title" style="margin:0;">New Outer Boundary Seam</div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="add-seam-panel-a">Panel A</label>
+                  <select id="add-seam-panel-a"></select>
+                </div>
+                <div class="field">
+                  <label for="add-seam-panel-b">Panel B</label>
+                  <select id="add-seam-panel-b"></select>
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="add-seam-a-start">A [fStart, fEnd]</label>
+                  <div style="display:flex; gap:4px; align-items:center;">
+                    <input id="add-seam-a-start" class="seam-range-input" type="number" min="0" max="1" step="0.01" value="0.00" />
+                    <input id="add-seam-a-end" class="seam-range-input" type="number" min="0" max="1" step="0.01" value="0.25" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="add-seam-b-start">B [fStart, fEnd]</label>
+                  <div style="display:flex; gap:4px; align-items:center;">
+                    <input id="add-seam-b-start" class="seam-range-input" type="number" min="0" max="1" step="0.01" value="0.25" />
+                    <input id="add-seam-b-end" class="seam-range-input" type="number" min="0" max="1" step="0.01" value="0.00" />
+                  </div>
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="add-seam-name">Name (optional)</label>
+                  <input id="add-seam-name" type="text" maxlength="200" placeholder="manual_seam" />
+                </div>
+                <div class="field">
+                  <label for="add-seam-fold-angle">Fold Angle (&deg;)</label>
+                  <input id="add-seam-fold-angle" type="number" min="0" max="360" step="1" value="180" />
+                </div>
+              </div>
+              <div style="display:flex; gap:6px; align-items:center;">
+                <button id="btn-add-seam" class="btn btn-success btn-sm" type="submit" style="flex:1 1 auto;">Create Seam</button>
+              </div>
+            </form>
+
             <div class="filter-row">
               <button class="filter-btn active" data-filter="all" type="button">All</button>
               <button class="filter-btn" data-filter="review" type="button">Low / Med</button>
@@ -976,6 +1196,47 @@
             </div>
             <div id="seams-list">
               <div class="muted-note">Load a pattern to inspect sewing intervals.</div>
+            </div>
+          </div>
+
+          <!-- Batch Processing Tab -->
+          <div id="tab-batch" class="tab-pane" role="tabpanel">
+            <div class="section-title">Batch Pattern Folder Processing</div>
+            <form id="batch-form" class="editor-card">
+              <div class="field">
+                <label for="batch-input-dir">Input Directory</label>
+                <input id="batch-input-dir" type="text" placeholder="e.g. H:\patterns\batch_in" />
+              </div>
+              <div class="field">
+                <label for="batch-output-dir">Output Directory</label>
+                <input id="batch-output-dir" type="text" placeholder="e.g. H:\patterns\batch_out" />
+              </div>
+              <div style="display:flex; flex-wrap:wrap; gap:10px;">
+                <label class="chk-inline">
+                  <input id="batch-recursive" type="checkbox" />
+                  <span>Recursive</span>
+                </label>
+                <label class="chk-inline">
+                  <input id="batch-diagnostic" type="checkbox" />
+                  <span>Render Diagnostics</span>
+                </label>
+              </div>
+              <button id="btn-run-batch" class="btn btn-primary" type="submit">Run Batch</button>
+              <div id="batch-status" class="mono-stat" style="color:var(--text-muted);">No batch job run yet.</div>
+            </form>
+            <div id="batch-results-wrap" style="overflow-x:auto; margin-top:8px;">
+              <table id="batch-results-table" class="batch-table" style="display:none;">
+                <thead>
+                  <tr>
+                    <th>File</th>
+                    <th>Status</th>
+                    <th>P/S</th>
+                    <th>H/M/L</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="batch-results-tbody"></tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -1039,10 +1300,21 @@
         showLabels: true,
         connectorMode: "selected", // "selected" | "all" | "off"
         layoutMode: "auto", // "auto" | "packed" | "native"
+        viewMode: "2d", // "2d" | "3d" | "split"
         selectedStyle: "Curved",
         busy: false,
         feedbackCount: 0,
+        retrainAvailable: true,
         retrainPollTimer: null,
+        batchPollTimer: null,
+        bridgePollTimer: null,
+        preview3d: null,
+        preview3dRevision: null,
+        cam3d: { yaw: 0.45, pitch: 0.25, dist: 1900, target: [0, 1050, 0] },
+        orbiting3d: false,
+        orbitStart3d: null,
+        seamHandleDrag: null,
+        pickSeamStep: 0, // 0=off, 1=A_start, 2=A_end, 3=B_start, 4=B_end
         viewBox: { x: -100, y: -100, w: 800, h: 600 },
         panning: false,
         panStart: null,
@@ -1058,6 +1330,8 @@
         chkAutoRepair: document.getElementById("chk-auto-repair"),
         btnSaveConfig: document.getElementById("btn-save-config"),
         btnLoadPath: document.getElementById("btn-load-path"),
+        btnPushClo: document.getElementById("btn-push-clo"),
+        cloSyncBadge: document.getElementById("clo-sync-badge"),
         btnExport: document.getElementById("btn-export"),
         triageStrip: document.getElementById("triage-strip"),
         toastBar: document.getElementById("toast-bar"),
@@ -1066,6 +1340,15 @@
         canvasPane: document.getElementById("canvas-pane"),
         svg: document.getElementById("pattern-svg"),
         viewportRoot: document.getElementById("viewport-root"),
+        viewport3d: document.getElementById("viewport-3d"),
+        viewport3dStats: document.getElementById("viewport-3d-stats"),
+        btnView2d: document.getElementById("btn-view-2d"),
+        btnView3d: document.getElementById("btn-view-3d"),
+        btnViewSplit: document.getElementById("btn-view-split"),
+        chk3dGravity: document.getElementById("chk-3d-gravity"),
+        in3dSteps: document.getElementById("in-3d-steps"),
+        btn3dRefresh: document.getElementById("btn-3d-refresh"),
+        btn3dReset: document.getElementById("btn-3d-reset"),
         emptyState: document.getElementById("empty-state"),
         loadingOverlay: document.getElementById("loading-overlay"),
         loadingText: document.getElementById("loading-text"),
@@ -1077,6 +1360,32 @@
         btnToggleConnectors: document.getElementById("btn-toggle-connectors"),
         btnToggleLayout: document.getElementById("btn-toggle-layout"),
         tabBtnPanel: document.getElementById("tab-btn-panel"),
+        tabBtnSeams: document.getElementById("tab-btn-seams"),
+        tabBtnBatch: document.getElementById("tab-btn-batch"),
+        tabPanel: document.getElementById("tab-panel"),
+        tabSeams: document.getElementById("tab-seams"),
+        tabBatch: document.getElementById("tab-batch"),
+        btnToggleAddSeam: document.getElementById("btn-toggle-add-seam"),
+        btnPickSeamPoints: document.getElementById("btn-pick-seam-points"),
+        addSeamForm: document.getElementById("add-seam-form"),
+        addSeamPanelA: document.getElementById("add-seam-panel-a"),
+        addSeamPanelB: document.getElementById("add-seam-panel-b"),
+        addSeamAStart: document.getElementById("add-seam-a-start"),
+        addSeamAEnd: document.getElementById("add-seam-a-end"),
+        addSeamBStart: document.getElementById("add-seam-b-start"),
+        addSeamBEnd: document.getElementById("add-seam-b-end"),
+        addSeamName: document.getElementById("add-seam-name"),
+        addSeamFoldAngle: document.getElementById("add-seam-fold-angle"),
+        btnAddSeam: document.getElementById("btn-add-seam"),
+        batchForm: document.getElementById("batch-form"),
+        batchInputDir: document.getElementById("batch-input-dir"),
+        batchOutputDir: document.getElementById("batch-output-dir"),
+        batchRecursive: document.getElementById("batch-recursive"),
+        batchDiagnostic: document.getElementById("batch-diagnostic"),
+        btnRunBatch: document.getElementById("btn-run-batch"),
+        batchStatus: document.getElementById("batch-status"),
+        batchResultsTable: document.getElementById("batch-results-table"),
+        batchResultsTbody: document.getElementById("batch-results-tbody"),
         tabBtnSeams: document.getElementById("tab-btn-seams"),
         tabPanel: document.getElementById("tab-panel"),
         tabSeams: document.getElementById("tab-seams"),
@@ -1127,9 +1436,11 @@
         els.btnLoadPath.disabled = isLoading;
         els.btnApplyPanel.disabled = isLoading;
         els.btnExport.disabled = isLoading || !state.session;
+        els.btnPushClo.disabled = isLoading || !state.session;
         els.btnRunRepair.disabled = isLoading || !state.session;
         els.btnSaveFeedback.disabled = isLoading || !state.session;
         els.btnSaveConfig.disabled = isLoading;
+        if (els.btnAddSeam) els.btnAddSeam.disabled = isLoading || !state.session;
       }
 
       async function apiFetch(url, options) {
@@ -1243,12 +1554,36 @@
       function setActiveTab(tab) {
         state.activeTab = tab;
         const isPanel = tab === "panel";
+        const isSeams = tab === "seams";
+        const isBatch = tab === "batch";
         els.tabBtnPanel.classList.toggle("active", isPanel);
         els.tabBtnPanel.setAttribute("aria-selected", String(isPanel));
-        els.tabBtnSeams.classList.toggle("active", !isPanel);
-        els.tabBtnSeams.setAttribute("aria-selected", String(!isPanel));
+        els.tabBtnSeams.classList.toggle("active", isSeams);
+        els.tabBtnSeams.setAttribute("aria-selected", String(isSeams));
+        els.tabBtnBatch.classList.toggle("active", isBatch);
+        els.tabBtnBatch.setAttribute("aria-selected", String(isBatch));
         els.tabPanel.classList.toggle("active", isPanel);
-        els.tabSeams.classList.toggle("active", !isPanel);
+        els.tabSeams.classList.toggle("active", isSeams);
+        els.tabBatch.classList.toggle("active", isBatch);
+      }
+
+      function setViewMode(mode) {
+        state.viewMode = mode === "3d" ? "3d" : (mode === "split" ? "split" : "2d");
+        els.canvasPane.classList.remove("mode-2d", "mode-3d", "mode-split");
+        els.canvasPane.classList.add("mode-" + state.viewMode);
+        els.btnView2d.classList.toggle("active", state.viewMode === "2d");
+        els.btnView3d.classList.toggle("active", state.viewMode === "3d");
+        els.btnViewSplit.classList.toggle("active", state.viewMode === "split");
+        if (state.viewMode !== "2d" && state.session) {
+          if (!state.preview3d || state.preview3dRevision !== state.session.revision) {
+            fetchPreview3d(false);
+          } else {
+            render3dViewport();
+          }
+        }
+        if (state.viewMode !== "3d" && state.session) {
+          fitCanvas();
+        }
       }
 
       function renderTriage() {
@@ -1450,7 +1785,31 @@
         els.edOrientation.value = String(selected.arrangement ? selected.arrangement.orientation_deg : 0);
       }
 
+      function populateAddSeamSelectors() {
+        const panels = (state.session && state.session.view && state.session.view.panels) || [];
+        const prevA = els.addSeamPanelA.value;
+        const prevB = els.addSeamPanelB.value;
+        els.addSeamPanelA.textContent = "";
+        els.addSeamPanelB.textContent = "";
+        for (const p of panels) {
+          const oA = document.createElement("option");
+          oA.value = p.panel_id;
+          oA.textContent = p.name + " (" + p.panel_id + ")";
+          els.addSeamPanelA.appendChild(oA);
+          const oB = document.createElement("option");
+          oB.value = p.panel_id;
+          oB.textContent = p.name + " (" + p.panel_id + ")";
+          els.addSeamPanelB.appendChild(oB);
+        }
+        if (panels.length > 0) {
+          els.addSeamPanelA.value = panels.some((p) => p.panel_id === prevA) ? prevA : panels[0].panel_id;
+          const fallbackB = panels.length > 1 ? panels[1].panel_id : panels[0].panel_id;
+          els.addSeamPanelB.value = panels.some((p) => p.panel_id === prevB) ? prevB : fallbackB;
+        }
+      }
+
       function renderSeamsInspector() {
+        populateAddSeamSelectors();
         els.seamsList.textContent = "";
         if (!state.session) {
           els.countSeams.textContent = "0";
@@ -1513,9 +1872,62 @@
           const d1 = s.first.direction ? "+" : "-";
           const d2 = s.second.direction ? "+" : "-";
           ep.textContent =
-            "A: " + s.first.panel_id + " [" + s.first.start_param.toFixed(2) + " -> " + s.first.end_param.toFixed(2) + " " + d1 + "]\n" +
-            "B: " + s.second.panel_id + " [" + s.second.start_param.toFixed(2) + " -> " + s.second.end_param.toFixed(2) + " " + d2 + "]";
+            "A: " + s.first.panel_id + " [" + s.first.start_param.toFixed(3) + " -> " + s.first.end_param.toFixed(3) + " " + d1 + "]\n" +
+            "B: " + s.second.panel_id + " [" + s.second.start_param.toFixed(3) + " -> " + s.second.end_param.toFixed(3) + " " + d2 + "]";
           ep.style.whiteSpace = "pre-wrap";
+
+          // Editable [fStart, fEnd] inputs for Endpoint A & B
+          const rangeGrid = document.createElement("div");
+          rangeGrid.className = "seam-range-grid";
+          const mkNum = (val, lbl) => {
+            const inp = document.createElement("input");
+            inp.type = "number";
+            inp.min = "0";
+            inp.max = "1";
+            inp.step = "0.01";
+            inp.value = Number(val).toFixed(3);
+            inp.className = "seam-range-input";
+            inp.setAttribute("aria-label", lbl);
+            return inp;
+          };
+          const aLbl = document.createElement("span");
+          aLbl.textContent = "A:";
+          const aStartIn = mkNum(s.first.start_param, s.tag + " first start_param");
+          const aEndIn = mkNum(s.first.end_param, s.tag + " first end_param");
+          const bLbl = document.createElement("span");
+          bLbl.textContent = "B:";
+          const bStartIn = mkNum(s.second.start_param, s.tag + " second start_param");
+          const bEndIn = mkNum(s.second.end_param, s.tag + " second end_param");
+          const applyRangeBtn = document.createElement("button");
+          applyRangeBtn.type = "button";
+          applyRangeBtn.className = "btn btn-sm btn-primary";
+          applyRangeBtn.textContent = "Apply Range";
+          applyRangeBtn.disabled = state.busy;
+          applyRangeBtn.addEventListener("click", () => {
+            const fs1 = parseFloat(aStartIn.value);
+            const fe1 = parseFloat(aEndIn.value);
+            const fs2 = parseFloat(bStartIn.value);
+            const fe2 = parseFloat(bEndIn.value);
+            for (const v of [fs1, fe1, fs2, fe2]) {
+              if (!Number.isFinite(v) || v < 0 || v > 1) {
+                showToast("Seam [fStart, fEnd] parameters must be in [0.0, 1.0].", "error");
+                return;
+              }
+            }
+            patchSeam(s.seam_id, {
+              first: { start_param: fs1, end_param: fe1 },
+              second: { start_param: fs2, end_param: fe2 },
+            });
+          });
+          const spacerEl = document.createElement("span");
+          rangeGrid.appendChild(aLbl);
+          rangeGrid.appendChild(aStartIn);
+          rangeGrid.appendChild(aEndIn);
+          rangeGrid.appendChild(spacerEl);
+          rangeGrid.appendChild(bLbl);
+          rangeGrid.appendChild(bStartIn);
+          rangeGrid.appendChild(bEndIn);
+          rangeGrid.appendChild(applyRangeBtn);
 
           const controls = document.createElement("div");
           controls.className = "seam-controls";
@@ -1569,9 +1981,61 @@
 
           card.appendChild(head);
           card.appendChild(ep);
+          card.appendChild(rangeGrid);
           card.appendChild(controls);
           els.seamsList.appendChild(card);
         }
+      }
+
+      function clientToSvgCoords(clientX, clientY) {
+        const rect = els.svg.getBoundingClientRect();
+        if (!rect.width || !rect.height) return [0, 0];
+        const rx = (clientX - rect.left) / rect.width;
+        const ry = (clientY - rect.top) / rect.height;
+        return [
+          state.viewBox.x + rx * state.viewBox.w,
+          state.viewBox.y + ry * state.viewBox.h,
+        ];
+      }
+
+      function projectPointOntoPanelContour(panel, svgX, svgY) {
+        const off = panelOffset(panel);
+        const px = svgX - off[0];
+        const py = -(svgY) - off[1];
+        const pts = panel.outline || [];
+        if (pts.length < 2) return { param: 0.0, pt: [0, 0], dist: Infinity };
+        const poly = pts.slice();
+        const first = poly[0];
+        const last = poly[poly.length - 1];
+        if (Math.hypot(first[0] - last[0], first[1] - last[1]) > 1e-4) {
+          poly.push(first);
+        }
+        const cum = [0];
+        for (let i = 1; i < poly.length; i++) {
+          cum.push(cum[i - 1] + Math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1]));
+        }
+        const total = cum[cum.length - 1];
+        if (total <= 1e-6) return { param: 0.0, pt: poly[0], dist: 0 };
+        let bestDist = Infinity;
+        let bestParam = 0.0;
+        let bestPt = poly[0];
+        for (let i = 0; i < poly.length - 1; i++) {
+          const ax = poly[i][0], ay = poly[i][1];
+          const bx = poly[i + 1][0], by = poly[i + 1][1];
+          const dx = bx - ax, dy = by - ay;
+          const len2 = dx * dx + dy * dy;
+          let t = len2 > 1e-9 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0.0;
+          t = Math.max(0.0, Math.min(1.0, t));
+          const qx = ax + t * dx, qy = ay + t * dy;
+          const d = Math.hypot(px - qx, py - qy);
+          if (d < bestDist) {
+            bestDist = d;
+            bestPt = [qx, qy];
+            const arc = cum[i] + t * Math.sqrt(len2);
+            bestParam = Math.max(0.0, Math.min(1.0, arc / total));
+          }
+        }
+        return { param: bestParam, pt: bestPt, dist: bestDist };
       }
 
       function renderCanvas() {
@@ -1579,6 +2043,7 @@
         const hasSession = Boolean(state.session && state.session.view);
         els.emptyState.style.display = hasSession ? "none" : "flex";
         els.btnExport.disabled = !hasSession || state.busy;
+        els.btnPushClo.disabled = !hasSession || state.busy;
         if (!hasSession) return;
 
         const panels = state.session.view.panels || [];
@@ -1605,6 +2070,35 @@
           });
           grp.addEventListener("click", (ev) => {
             ev.stopPropagation();
+            if (state.pickSeamStep > 0) {
+              const [sx, sy] = clientToSvgCoords(ev.clientX, ev.clientY);
+              const proj = projectPointOntoPanelContour(p, sx, sy);
+              const tStr = proj.param.toFixed(3);
+              if (state.pickSeamStep === 1) {
+                els.addSeamPanelA.value = p.panel_id;
+                els.addSeamAStart.value = tStr;
+                state.pickSeamStep = 2;
+                showToast("Picked Panel A start (" + tStr + "). Click Panel A end point.", "info");
+              } else if (state.pickSeamStep === 2) {
+                els.addSeamPanelA.value = p.panel_id;
+                els.addSeamAEnd.value = tStr;
+                state.pickSeamStep = 3;
+                showToast("Picked Panel A end (" + tStr + "). Click Panel B start point.", "info");
+              } else if (state.pickSeamStep === 3) {
+                els.addSeamPanelB.value = p.panel_id;
+                els.addSeamBStart.value = tStr;
+                state.pickSeamStep = 4;
+                showToast("Picked Panel B start (" + tStr + "). Click Panel B end point.", "info");
+              } else {
+                els.addSeamPanelB.value = p.panel_id;
+                els.addSeamBEnd.value = tStr;
+                state.pickSeamStep = 0;
+                els.btnPickSeamPoints.textContent = "Pick on 2D Canvas";
+                els.addSeamForm.style.display = "flex";
+                showToast("Picked Panel B end (" + tStr + "). Review and click Create Seam.", "success");
+              }
+              return;
+            }
             state.selectedPanelId = p.panel_id;
             state.selectedSeamId = null;
             setActiveTab("panel");
@@ -1809,10 +2303,265 @@
         els.viewportRoot.appendChild(connectorsLayer);
         els.viewportRoot.appendChild(seamsLayer);
 
+        // Layer 3: Draggable contour endpoint handles for selected non-internal seam
+        if (state.selectedSeamId) {
+          const selSeam = seams.find((s) => s.seam_id === state.selectedSeamId);
+          if (selSeam) {
+            const handlesLayer = svgEl("g", { id: "layer-seam-handles" });
+            const handleR = Math.max(4.5, labelSize * 0.42);
+            const addHandle = (sideKey, endKey, ep) => {
+              if (!ep || ep.is_internal || !ep.points || ep.points.length < 2) return;
+              const off = offsetById.get(ep.panel_id);
+              const panelObj = panelById.get(ep.panel_id);
+              if (!off || !panelObj) return;
+              const rawPt = endKey === "start" ? ep.points[0] : ep.points[ep.points.length - 1];
+              const sPt = toSvgPoint(rawPt, off);
+              const circ = svgEl("circle", {
+                class: "seam-handle",
+                cx: sPt[0].toFixed(2),
+                cy: sPt[1].toFixed(2),
+                r: handleR.toFixed(2),
+                fill: endKey === "start" ? "#22c55e" : "#f59e0b",
+                stroke: "#ffffff",
+                "stroke-width": "2",
+                "data-seam-handle": sideKey + "-" + endKey,
+              });
+              circ.addEventListener("mousedown", (ev) => {
+                if (ev.button !== 0 || state.busy) return;
+                ev.stopPropagation();
+                state.seamHandleDrag = {
+                  seamId: selSeam.seam_id,
+                  sideKey: sideKey,
+                  endKey: endKey,
+                  panel: panelObj,
+                  otherParam: endKey === "start" ? ep.end_param : ep.start_param,
+                  currentParam: endKey === "start" ? ep.start_param : ep.end_param,
+                  circleEl: circ,
+                };
+              });
+              handlesLayer.appendChild(circ);
+            };
+            addHandle("first", "start", selSeam.first);
+            addHandle("first", "end", selSeam.first);
+            addHandle("second", "start", selSeam.second);
+            addHandle("second", "end", selSeam.second);
+            els.viewportRoot.appendChild(handlesLayer);
+          }
+        }
+
         els.canvasStatus.textContent =
           state.session.source_name + "  |  " +
           panels.length + " panels, " + seams.length + " seams  |  Layout: " + resolvedLayoutMode() +
           "  |  Pan: drag, Zoom: wheel";
+      }
+
+      // Offline 3D XPBD Pre-Drape Renderer
+      function render3dViewport() {
+        const canvas = els.viewport3d;
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        const w = Math.max(300, Math.floor((rect.width || 600) * dpr));
+        const h = Math.max(240, Math.floor((rect.height || 400) * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+
+        ctx.clearRect(0, 0, w, h);
+        const grad = ctx.createRadialGradient(w * 0.5, h * 0.4, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.7);
+        grad.addColorStop(0, "#172236");
+        grad.addColorStop(1, "#090d14");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+
+        const data = state.preview3d;
+        if (!data || !data.panels) {
+          ctx.fillStyle = "#687893";
+          ctx.font = Math.round(13 * dpr) + "px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText("Load a pattern and click Simulate 3D to preview cloth drape.", w / 2, h / 2);
+          return;
+        }
+
+        const cam = state.cam3d;
+        const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+        const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+        const fov = Math.min(w, h) * 1.15;
+
+        function project(pt) {
+          const dx = pt[0] - cam.target[0];
+          const dy = pt[1] - cam.target[1];
+          const dz = pt[2] - cam.target[2];
+          // Yaw around Y, then pitch around X
+          const x1 = dx * cy - dz * sy;
+          const z1 = dx * sy + dz * cy;
+          const y2 = dy * cp - z1 * sp;
+          const z2 = dy * sp + z1 * cp + cam.dist;
+          if (z2 <= 20) return null;
+          const scale = fov / z2;
+          return [w * 0.5 + x1 * scale, h * 0.5 - y2 * scale, z2, x1, y2];
+        }
+
+        // Draw subtle avatar proxy primitives first
+        const prims = data.avatar_primitives || [];
+        ctx.save();
+        for (const pr of prims) {
+          const p0 = pr.p0 || pr.start || (pr.center ? [pr.center[0], pr.center[1] - (pr.half_height || 60), pr.center[2]] : null);
+          const p1 = pr.p1 || pr.end || (pr.center ? [pr.center[0], pr.center[1] + (pr.half_height || 60), pr.center[2]] : null);
+          const rad = Number(pr.radius_mm || pr.radius || pr.r || 80);
+          if (!p0 || !p1) continue;
+          const q0 = project(p0);
+          const q1 = project(p1);
+          if (!q0 || !q1) continue;
+          const avgZ = 0.5 * (q0[2] + q1[2]);
+          const pxRad = Math.max(4, (rad * fov) / avgZ);
+          ctx.beginPath();
+          ctx.moveTo(q0[0], q0[1]);
+          ctx.lineTo(q1[0], q1[1]);
+          ctx.strokeStyle = "rgba(100, 116, 139, 0.24)";
+          ctx.lineWidth = pxRad * 2;
+          ctx.lineCap = "round";
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // Collect all panel triangles for painter's Z-sorting
+        const rolePalette = [
+          [56, 189, 248],
+          [52, 211, 153],
+          [167, 139, 250],
+          [251, 191, 36],
+          [244, 114, 182],
+          [96, 165, 250],
+        ];
+        const faces = [];
+        const panels = data.panels || [];
+        for (let pIdx = 0; pIdx < panels.length; pIdx++) {
+          const pan = panels[pIdx];
+          const verts = pan.vertices || [];
+          const tris = pan.triangles || [];
+          const baseRgb = pan.panel_id === state.selectedPanelId
+            ? [14, 165, 233]
+            : rolePalette[pIdx % rolePalette.length];
+
+          const projVerts = verts.map(project);
+          for (const tri of tris) {
+            const v0 = verts[tri[0]], v1 = verts[tri[1]], v2 = verts[tri[2]];
+            const q0 = projVerts[tri[0]], q1 = projVerts[tri[1]], q2 = projVerts[tri[2]];
+            if (!v0 || !v1 || !v2 || !q0 || !q1 || !q2) continue;
+
+            // Face normal for Lambertian shading
+            const ux = v1[0] - v0[0], uy = v1[1] - v0[1], uz = v1[2] - v0[2];
+            const vx = v2[0] - v0[0], vy = v2[1] - v0[1], vz = v2[2] - v0[2];
+            const nx = uy * vz - uz * vy;
+            const ny = uz * vx - ux * vz;
+            const nz = ux * vy - uy * vx;
+            const nLen = Math.hypot(nx, ny, nz) || 1;
+            const lDot = Math.abs((nx * 0.35 + ny * 0.55 + nz * 0.75) / nLen);
+            const shade = 0.42 + 0.58 * Math.min(1, lDot);
+
+            faces.push({
+              z: (q0[2] + q1[2] + q2[2]) / 3,
+              q0, q1, q2,
+              fill: "rgba(" +
+                Math.round(baseRgb[0] * shade) + "," +
+                Math.round(baseRgb[1] * shade) + "," +
+                Math.round(baseRgb[2] * shade) + ",0.88)",
+              stroke: "rgba(15, 23, 42, 0.35)",
+            });
+          }
+        }
+
+        faces.sort((a, b) => b.z - a.z);
+        ctx.lineWidth = Math.max(0.6, 0.75 * dpr);
+        for (const f of faces) {
+          ctx.beginPath();
+          ctx.moveTo(f.q0[0], f.q0[1]);
+          ctx.lineTo(f.q1[0], f.q1[1]);
+          ctx.lineTo(f.q2[0], f.q2[1]);
+          ctx.closePath();
+          ctx.fillStyle = f.fill;
+          ctx.fill();
+          ctx.strokeStyle = f.stroke;
+          ctx.stroke();
+        }
+
+        // Draw 3D seam lines & strain gap connectors
+        for (const sm of (data.seams_3d || [])) {
+          const isSel = sm.seam_id === state.selectedSeamId;
+          const col = sm.color || "#ef4444";
+          const drawPoly = (pts) => {
+            if (!pts || pts.length < 2) return;
+            ctx.beginPath();
+            let started = false;
+            for (const pt of pts) {
+              const q = project(pt);
+              if (!q) continue;
+              if (!started) { ctx.moveTo(q[0], q[1]); started = true; }
+              else ctx.lineTo(q[0], q[1]);
+            }
+            if (started) {
+              ctx.strokeStyle = col;
+              ctx.lineWidth = (isSel ? 3.2 : 2.0) * dpr;
+              ctx.stroke();
+            }
+          };
+          drawPoly(sm.points_a);
+          drawPoly(sm.points_b);
+        }
+
+        const metrics = data.sim_metrics || {};
+        const issCount = (data.issues || []).length;
+        els.viewport3dStats.textContent =
+          "3D XPBD: " + (metrics.sim_ms !== undefined ? metrics.sim_ms + " ms" : "-") +
+          " | gap " + (metrics.max_seam_gap_mm !== undefined ? Number(metrics.max_seam_gap_mm).toFixed(1) : "-") + " mm" +
+          " | clip " + (metrics.body_clip_ratio !== undefined ? (Number(metrics.body_clip_ratio) * 100).toFixed(1) : "0.0") + "%" +
+          " | drop " + (metrics.max_gravity_drop_mm !== undefined ? Number(metrics.max_gravity_drop_mm).toFixed(1) : "-") + " mm" +
+          " | issues: " + issCount;
+      }
+
+      function centerCamera3dOnPreview() {
+        const data = state.preview3d;
+        if (!data || !data.panels || !data.panels.length) return;
+        let sx = 0, sy = 0, sz = 0, cnt = 0;
+        for (const p of data.panels) {
+          for (const v of (p.vertices || [])) {
+            sx += v[0]; sy += v[1]; sz += v[2]; cnt += 1;
+          }
+        }
+        if (cnt > 0) {
+          state.cam3d.target = [sx / cnt, sy / cnt, sz / cnt];
+        }
+      }
+
+      async function fetchPreview3d(resetCam) {
+        if (!state.session) return;
+        const steps = parseInt(els.in3dSteps.value, 10);
+        const safeSteps = Number.isNaN(steps) ? 24 : Math.max(0, Math.min(200, steps));
+        els.in3dSteps.value = String(safeSteps);
+        try {
+          const url = "/api/sessions/" + encodeURIComponent(state.session.session_id) + "/preview-3d";
+          const data = await apiFetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              num_steps: safeSteps,
+              gravity_enabled: Boolean(els.chk3dGravity.checked),
+            }),
+          });
+          state.preview3d = data;
+          state.preview3dRevision = state.session.revision;
+          if (resetCam || !state.cam3d.initialized) {
+            centerCamera3dOnPreview();
+            state.cam3d.initialized = true;
+          }
+          render3dViewport();
+        } catch (err) {
+          showToast(err.message || "Failed to simulate 3D pre-drape preview.", "error");
+        }
       }
 
       function renderAll() {
@@ -1821,6 +2570,9 @@
         renderSeamsInspector();
         renderPhysicsAndML();
         renderCanvas();
+        if (state.viewMode !== "2d") {
+          render3dViewport();
+        }
       }
 
       function applySession(payload, shouldFit) {
@@ -1841,6 +2593,9 @@
         }
         renderAll();
         if (shouldFit) fitCanvas();
+        if (state.viewMode !== "2d" && state.preview3dRevision !== payload.revision) {
+          fetchPreview3d(shouldFit);
+        }
       }
 
       async function analyzeFilePath(filePath) {
@@ -2018,6 +2773,10 @@
 
       function renderMlStatusSummary(statusData) {
         if (!statusData) return;
+        if (typeof statusData.retrain_available === "boolean") {
+          state.retrainAvailable = statusData.retrain_available;
+          els.btnRetrain.disabled = !state.retrainAvailable;
+        }
         if (typeof statusData.feedback_record_count === "number") {
           state.feedbackCount = statusData.feedback_record_count;
           els.feedbackCountBadge.textContent = String(state.feedbackCount) + " saved";
@@ -2025,6 +2784,9 @@
         const m = statusData.models || {};
         const job = statusData.latest_job;
         let text = "ONNX: " + (m.seam_gnn_exists ? "seam_gnn" : "none") + "/" + (m.panel_role_exists ? "panel_role" : "none");
+        if (statusData.retrain_available === false) {
+          text += " | Retrain unavailable (no torch)";
+        }
         if (job) {
           text += " | Last job " + job.job_id + ": " + job.status;
           if (job.result && job.result.after_metrics) {
@@ -2034,6 +2796,203 @@
           }
         }
         els.retrainStatus.textContent = text;
+      }
+
+      async function createNewSeam(ev) {
+        ev.preventDefault();
+        if (!state.session) return;
+        const pa = els.addSeamPanelA.value;
+        const pb = els.addSeamPanelB.value;
+        const s1 = parseFloat(els.addSeamAStart.value);
+        const e1 = parseFloat(els.addSeamAEnd.value);
+        const s2 = parseFloat(els.addSeamBStart.value);
+        const e2 = parseFloat(els.addSeamBEnd.value);
+        const foldAngle = parseInt(els.addSeamFoldAngle.value, 10);
+        const nm = els.addSeamName.value.trim();
+
+        for (const v of [s1, e1, s2, e2]) {
+          if (!Number.isFinite(v) || v < 0 || v > 1) {
+            showToast("All [fStart, fEnd] values must be in [0.0, 1.0].", "error");
+            return;
+          }
+        }
+        if (Number.isNaN(foldAngle) || foldAngle < 0 || foldAngle > 360) {
+          showToast("Fold angle must be an integer in [0, 360].", "error");
+          return;
+        }
+        hideToast();
+        setLoading(true, "Creating new seam...");
+        try {
+          const url = "/api/sessions/" + encodeURIComponent(state.session.session_id) + "/seams";
+          const data = await apiFetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              first: { panel_id: pa, start_param: s1, end_param: e1 },
+              second: { panel_id: pb, start_param: s2, end_param: e2 },
+              name: nm || null,
+              fold_angle: foldAngle,
+            }),
+          });
+          if (data.created_seam_id) state.selectedSeamId = data.created_seam_id;
+          applySession(data, false);
+          els.addSeamForm.style.display = "none";
+          showToast("Created seam " + (data.created_seam_id || "") + " (rev " + data.revision + ").", "success");
+        } catch (err) {
+          showToast(err.message || "Failed to create seam.", "error");
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      async function refreshCloBridgeStatus() {
+        try {
+          const st = await apiFetch("/api/clo-bridge/status");
+          if (st.watcher_active) {
+            els.cloSyncBadge.className = "pill pill-high";
+            els.cloSyncBadge.textContent = "CLO Online (" + st.processed_jobs + " ok)";
+          } else {
+            els.cloSyncBadge.className = "pill pill-neutral";
+            els.cloSyncBadge.textContent = "CLO Offline (q:" + st.pending_jobs + ")";
+          }
+        } catch (_err) {
+          els.cloSyncBadge.className = "pill pill-neutral";
+          els.cloSyncBadge.textContent = "CLO Bridge N/A";
+        }
+      }
+
+      async function pushSessionToClo() {
+        if (!state.session) return;
+        hideToast();
+        setLoading(true, "Pushing lossless CLO PatternJSON to CLO 3D Live-Sync...");
+        try {
+          const url = "/api/sessions/" + encodeURIComponent(state.session.session_id) + "/push-to-clo";
+          const res = await apiFetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({}),
+          });
+          showToast("Queued CLO live-sync job " + res.job_id + ".", "success");
+          refreshCloBridgeStatus();
+        } catch (err) {
+          showToast(err.message || "Failed to push to CLO 3D.", "error");
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      function renderBatchResults(job) {
+        if (!job) return;
+        let msg = "Batch " + job.job_id + ": " + job.status;
+        if (job.summary) {
+          msg += " (" + job.summary.succeeded + "/" + job.summary.total_files + " ok, " + job.summary.failed + " failed)";
+        } else if (job.error) {
+          msg += " (" + job.error + ")";
+        }
+        els.batchStatus.textContent = msg;
+
+        const results = (job.summary && job.summary.results) || [];
+        els.batchResultsTbody.textContent = "";
+        if (!results.length) {
+          els.batchResultsTable.style.display = "none";
+          return;
+        }
+        els.batchResultsTable.style.display = "table";
+        for (const item of results) {
+          const tr = document.createElement("tr");
+          const tdFile = document.createElement("td");
+          tdFile.textContent = item.relative_path || item.input_path;
+          tdFile.style.fontFamily = "var(--font-mono)";
+          const tdSt = document.createElement("td");
+          tdSt.textContent = item.status;
+          tdSt.style.color = item.status === "ok" ? "#86efac" : "#fca5a5";
+          const tdPs = document.createElement("td");
+          tdPs.textContent = item.status === "ok" ? (item.panel_count + "/" + item.seam_group_count) : "-";
+          const tdTriage = document.createElement("td");
+          if (item.confidence_triage && item.confidence_triage.panels && item.confidence_triage.seams) {
+            const pt = item.confidence_triage.panels;
+            const st = item.confidence_triage.seams;
+            tdTriage.textContent = (pt.high + st.high) + "/" + (pt.medium + st.medium) + "/" + (pt.low + st.low);
+          } else {
+            tdTriage.textContent = "-";
+          }
+          const tdAct = document.createElement("td");
+          if (item.status === "ok" && item.input_path) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-sm";
+            btn.textContent = "Open in Inspector";
+            btn.addEventListener("click", () => {
+              els.localPathInput.value = item.input_path;
+              setActiveTab("panel");
+              analyzeFilePath(item.input_path);
+            });
+            tdAct.appendChild(btn);
+          } else {
+            tdAct.textContent = item.error ? String(item.error).slice(0, 40) : "-";
+          }
+          tr.appendChild(tdFile);
+          tr.appendChild(tdSt);
+          tr.appendChild(tdPs);
+          tr.appendChild(tdTriage);
+          tr.appendChild(tdAct);
+          els.batchResultsTbody.appendChild(tr);
+        }
+      }
+
+      async function pollBatchJob(jobId) {
+        if (state.batchPollTimer) {
+          clearTimeout(state.batchPollTimer);
+          state.batchPollTimer = null;
+        }
+        try {
+          const job = await apiFetch("/api/batch/" + encodeURIComponent(jobId));
+          renderBatchResults(job);
+          if (job.status === "queued" || job.status === "running") {
+            state.batchPollTimer = setTimeout(() => pollBatchJob(jobId), 700);
+          } else {
+            els.btnRunBatch.disabled = false;
+            showToast(els.batchStatus.textContent, job.status === "failed" ? "error" : "success");
+          }
+        } catch (err) {
+          els.btnRunBatch.disabled = false;
+          els.batchStatus.textContent = "Batch poll error: " + (err.message || err);
+        }
+      }
+
+      async function runBatchForm(ev) {
+        ev.preventDefault();
+        const inDir = els.batchInputDir.value.trim();
+        const outDir = els.batchOutputDir.value.trim();
+        if (!inDir || !outDir) {
+          showToast("Both Input Directory and Output Directory are required.", "error");
+          return;
+        }
+        hideToast();
+        els.btnRunBatch.disabled = true;
+        els.batchStatus.textContent = "Starting batch job...";
+        try {
+          const job = await apiFetch("/api/batch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              input_dir: inDir,
+              output_dir: outDir,
+              category: els.categorySelect.value,
+              mode: els.modeSelect.value,
+              auto_repair: Boolean(els.chkAutoRepair.checked),
+              recursive: Boolean(els.batchRecursive.checked),
+              render_diagnostic: Boolean(els.batchDiagnostic.checked),
+              background: true,
+            }),
+          });
+          renderBatchResults(job);
+          pollBatchJob(job.job_id);
+        } catch (err) {
+          els.btnRunBatch.disabled = false;
+          els.batchStatus.textContent = "Batch failed: " + (err.message || err);
+          showToast(err.message || "Failed to start batch job.", "error");
+        }
       }
 
       function stopRetrainPolling() {
@@ -2094,6 +3053,35 @@
       els.btnRunRepair.addEventListener("click", runRepair);
       els.btnSaveFeedback.addEventListener("click", saveFeedback);
       els.btnRetrain.addEventListener("click", triggerRetrain);
+      els.btnPushClo.addEventListener("click", pushSessionToClo);
+      els.btnView2d.addEventListener("click", () => setViewMode("2d"));
+      els.btnView3d.addEventListener("click", () => setViewMode("3d"));
+      els.btnViewSplit.addEventListener("click", () => setViewMode("split"));
+      els.btn3dRefresh.addEventListener("click", () => fetchPreview3d(false));
+      els.btn3dReset.addEventListener("click", () => {
+        state.cam3d = { yaw: 0.45, pitch: 0.25, dist: 1900, target: [0, 1050, 0], initialized: false };
+        centerCamera3dOnPreview();
+        render3dViewport();
+      });
+      els.btnToggleAddSeam.addEventListener("click", () => {
+        const isHidden = els.addSeamForm.style.display === "none";
+        els.addSeamForm.style.display = isHidden ? "flex" : "none";
+      });
+      els.btnPickSeamPoints.addEventListener("click", () => {
+        if (!state.session) return;
+        if (state.pickSeamStep > 0) {
+          state.pickSeamStep = 0;
+          els.btnPickSeamPoints.textContent = "Pick on 2D Canvas";
+          hideToast();
+        } else {
+          state.pickSeamStep = 1;
+          els.btnPickSeamPoints.textContent = "Cancel Pick";
+          els.addSeamForm.style.display = "flex";
+          showToast("Click Panel A start point on the 2D pattern canvas.", "info");
+        }
+      });
+      els.addSeamForm.addEventListener("submit", createNewSeam);
+      els.batchForm.addEventListener("submit", runBatchForm);
       els.btnUpload.addEventListener("click", () => els.fileUpload.click());
       els.btnEmptyUpload.addEventListener("click", () => els.fileUpload.click());
       els.fileUpload.addEventListener("change", () => {
@@ -2146,6 +3134,25 @@
       });
 
       window.addEventListener("mousemove", (ev) => {
+        if (state.seamHandleDrag) {
+          const d = state.seamHandleDrag;
+          const [sx, sy] = clientToSvgCoords(ev.clientX, ev.clientY);
+          const proj = projectPointOntoPanelContour(d.panel, sx, sy);
+          d.currentParam = proj.param;
+          const off = panelOffset(d.panel);
+          const sPt = toSvgPoint(proj.pt, off);
+          d.circleEl.setAttribute("cx", sPt[0].toFixed(2));
+          d.circleEl.setAttribute("cy", sPt[1].toFixed(2));
+          return;
+        }
+        if (state.orbiting3d && state.orbitStart3d) {
+          const dx = ev.clientX - state.orbitStart3d.x;
+          const dy = ev.clientY - state.orbitStart3d.y;
+          state.cam3d.yaw = state.orbitStart3d.yaw + dx * 0.008;
+          state.cam3d.pitch = Math.max(-1.45, Math.min(1.45, state.orbitStart3d.pitch + dy * 0.008));
+          render3dViewport();
+          return;
+        }
         if (!state.panning || !state.panStart) return;
         const rect = els.svg.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
@@ -2160,6 +3167,20 @@
       });
 
       window.addEventListener("mouseup", () => {
+        if (state.seamHandleDrag) {
+          const d = state.seamHandleDrag;
+          state.seamHandleDrag = null;
+          const nextStart = d.endKey === "start" ? Number(d.currentParam.toFixed(4)) : Number(d.otherParam.toFixed(4));
+          const nextEnd = d.endKey === "end" ? Number(d.currentParam.toFixed(4)) : Number(d.otherParam.toFixed(4));
+          const body = {};
+          body[d.sideKey] = { start_param: nextStart, end_param: nextEnd };
+          patchSeam(d.seamId, body);
+        }
+        if (state.orbiting3d) {
+          state.orbiting3d = false;
+          state.orbitStart3d = null;
+          els.viewport3d.classList.remove("orbiting");
+        }
         if (state.panning) {
           state.panning = false;
           state.panStart = null;
@@ -2167,7 +3188,26 @@
         }
       });
 
+      els.viewport3d.addEventListener("mousedown", (ev) => {
+        if (ev.button !== 0) return;
+        state.orbiting3d = true;
+        els.viewport3d.classList.add("orbiting");
+        state.orbitStart3d = {
+          x: ev.clientX,
+          y: ev.clientY,
+          yaw: state.cam3d.yaw,
+          pitch: state.cam3d.pitch,
+        };
+      });
+
+      els.viewport3d.addEventListener("wheel", (ev) => {
+        ev.preventDefault();
+        state.cam3d.dist = Math.max(300, Math.min(8000, state.cam3d.dist * (ev.deltaY > 0 ? 1.12 : 0.89)));
+        render3dViewport();
+      }, { passive: false });
+
       els.svg.addEventListener("click", () => {
+        if (state.pickSeamStep > 0) return;
         state.selectedSeamId = null;
         renderAll();
       });
@@ -2203,6 +3243,7 @@
       // Tabs & filters
       els.tabBtnPanel.addEventListener("click", () => setActiveTab("panel"));
       els.tabBtnSeams.addEventListener("click", () => setActiveTab("seams"));
+      els.tabBtnBatch.addEventListener("click", () => setActiveTab("batch"));
 
       document.querySelectorAll(".filter-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -2275,6 +3316,8 @@
           if (mlStatus) {
             renderMlStatusSummary(mlStatus);
           }
+          refreshCloBridgeStatus();
+          state.bridgePollTimer = setInterval(refreshCloBridgeStatus, 5000);
 
           const params = new URLSearchParams(window.location.search);
           let initialId = params.get("session");

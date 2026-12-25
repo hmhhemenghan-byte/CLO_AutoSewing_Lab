@@ -14,9 +14,12 @@ Detects:
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from core_engine.physics.xpbd_drape import DrapeSimConfig
 
 from core_engine.geometry.curves import build_internal_shape_param
 from core_engine.ir import (
@@ -287,6 +290,8 @@ def audit_assembly_physics(
     stretch_bridge_max_mm: float = 260.0,
     stretch_endpoint_max_mm: float = 340.0,
     length_ratio_max: float = 1.45,
+    run_simulation: bool = True,
+    sim_config: Optional["DrapeSimConfig"] = None,
 ) -> PhysicsAuditReport:
     """
     Run all pre-drape 3D physics sanity checks on `(assembly, context)` without mutating them.
@@ -444,6 +449,44 @@ def audit_assembly_physics(
                 )
             )
 
+    # 6. Vectorized 3D XPBD pre-drape simulation (when enabled)
+    sim_metrics: Dict[str, Any] = {}
+    if run_simulation:
+        from core_engine.physics.xpbd_drape import simulate_garment_drape
+
+        sim_res = simulate_garment_drape(
+            assembly,
+            context,
+            proxy=avatar,
+            config=sim_config,
+        )
+        static_seam_error_ids: Set[str] = {
+            iss.seam_id
+            for iss in issues
+            if iss.seam_id and iss.code in ("SEAM_STRETCH_SPIKE", "SEAM_TWIST")
+        }
+        orphan_panel_ids: Set[str] = {
+            pid
+            for iss in issues
+            if iss.code == "ORPHAN_PANEL"
+            for pid in iss.panel_ids
+        }
+        for sim_iss in sim_res.issues:
+            if sim_iss.code == "SEAM_STRAIN_SPIKE" and sim_iss.seam_id in static_seam_error_ids:
+                continue
+            if (
+                sim_iss.code == "GRAVITY_DROP"
+                and sim_iss.severity == "warning"
+                and sim_iss.panel_ids
+                and all(pid in orphan_panel_ids for pid in sim_iss.panel_ids)
+            ):
+                continue
+            issues.append(sim_iss)
+
+        for key, val in sim_res.metrics.items():
+            m_key = key if key.startswith("sim_") else f"sim_{key}"
+            sim_metrics[m_key] = val
+
     error_count = sum(1 for i in issues if i.severity == "error")
     warning_count = sum(1 for i in issues if i.severity == "warning")
     issue_counts: Dict[str, int] = {}
@@ -469,6 +512,7 @@ def audit_assembly_physics(
         "error_count": error_count,
         "warning_count": warning_count,
         "issue_counts": issue_counts,
+        **sim_metrics,
     }
 
     return PhysicsAuditReport(

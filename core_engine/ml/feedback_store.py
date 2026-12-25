@@ -28,6 +28,7 @@ from .features_24d import (
     build_pair_feature_matrix,
     extract_interval_features_24d,
 )
+from .neural_classifier import extract_assembly_panel_role_features
 
 FEEDBACK_SCHEMA_VERSION = "1.0.0"
 
@@ -50,6 +51,7 @@ class FeedbackRecord:
     kept_seams: List[Dict[str, Any]] = field(default_factory=list)
     edge_features: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     labeled_pairs: List[Dict[str, Any]] = field(default_factory=list)
+    panel_role_features: Dict[str, List[float]] = field(default_factory=dict)
     schema_version: str = FEEDBACK_SCHEMA_VERSION
 
     def to_dict(self) -> Dict[str, Any]:
@@ -68,6 +70,10 @@ class FeedbackRecord:
                 pid: list(items) for pid, items in self.edge_features.items()
             },
             "labeled_pairs": list(self.labeled_pairs),
+            "panel_role_features": {
+                pid: [float(x) for x in vec]
+                for pid, vec in self.panel_role_features.items()
+            },
         }
 
     @classmethod
@@ -99,6 +105,17 @@ class FeedbackRecord:
                 raise ValueError(f"FeedbackRecord.edge_features[{pid!r}] must be a list")
             validated_edges[str(pid)] = [EdgeFeatureVector.from_dict(it).to_dict() for it in items]
 
+        prf_raw = raw.get("panel_role_features", {})
+        if prf_raw is None:
+            prf_raw = {}
+        if not isinstance(prf_raw, Mapping):
+            raise ValueError("FeedbackRecord.panel_role_features must be a mapping")
+        validated_prf: Dict[str, List[float]] = {}
+        for pid, vec in prf_raw.items():
+            if not isinstance(vec, list):
+                raise ValueError(f"FeedbackRecord.panel_role_features[{pid!r}] must be a list")
+            validated_prf[str(pid)] = [float(x) for x in vec]
+
         return cls(
             schema_version=str(raw.get("schema_version", FEEDBACK_SCHEMA_VERSION)),
             record_id=record_id,
@@ -112,6 +129,7 @@ class FeedbackRecord:
             kept_seams=list(raw.get("kept_seams", [])),
             edge_features=validated_edges,
             labeled_pairs=list(raw.get("labeled_pairs", [])),
+            panel_role_features=validated_prf,
         )
 
 
@@ -453,10 +471,15 @@ class FeedbackStore:
             _register_seam_pair(s, before_sip, 0, "removed")
 
         # Contrastive negatives: deterministic non-sewn inter-panel edge pairs
+        # Only generated when the garment has at least 1 supervised seam label
+        # (so role-only feedback records without seams do not fabricate negative seams).
         num_pos = sum(1 for lp in labeled_pairs if lp["label"] == 1)
         num_hard_neg = sum(1 for lp in labeled_pairs if lp["label"] == 0)
-        target_neg = max(1, num_pos) * self.max_contrastive_negatives_per_positive
-        needed_contrastive = max(0, target_neg - num_hard_neg)
+        if num_pos > 0 or num_hard_neg > 0:
+            target_neg = max(1, num_pos) * self.max_contrastive_negatives_per_positive
+            needed_contrastive = max(0, target_neg - num_hard_neg)
+        else:
+            needed_contrastive = 0
 
         if needed_contrastive > 0:
             panel_ids = sorted(edge_vecs_by_panel.keys())
@@ -494,6 +517,13 @@ class FeedbackStore:
                             )
                             added_neg += 1
 
+        role_feat_matrix = extract_assembly_panel_role_features(after_assembly, a_ctx)
+        panel_role_features: Dict[str, List[float]] = {
+            panel.panel_id: [float(x) for x in role_feat_matrix[idx]]
+            for idx, panel in enumerate(after_assembly.panels)
+            if idx < len(role_feat_matrix)
+        }
+
         record = FeedbackRecord(
             record_id=uuid.uuid4().hex,
             timestamp_utc=datetime.now(timezone.utc).isoformat(),
@@ -506,6 +536,7 @@ class FeedbackStore:
             kept_seams=kept_seams,
             edge_features=serialized_edges,
             labeled_pairs=labeled_pairs,
+            panel_role_features=panel_role_features,
         )
 
         self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)

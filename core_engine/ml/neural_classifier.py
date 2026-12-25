@@ -111,6 +111,21 @@ PANEL_ROLE_FEATURE_NAMES: Tuple[str, ...] = (
 
 PANEL_ROLE_FEATURE_DIM: int = len(PANEL_ROLE_FEATURE_NAMES)  # 48
 
+_PAIRED_ROLE_FAMILIES: Dict[str, str] = {
+    "bodice_front": "bodice",
+    "bodice_back": "bodice",
+    "skirt_front": "skirt",
+    "skirt_back": "skirt",
+    "sleeve_left": "sleeve",
+    "sleeve_right": "sleeve",
+    "cuff_left": "cuff",
+    "cuff_right": "cuff",
+    "pant_front_left": "pant",
+    "pant_front_right": "pant",
+    "pant_back_left": "pant",
+    "pant_back_right": "pant",
+}
+
 # Roles that GeometryRuleClassifier detects from strong structural/name evidence
 # outside the 15-class head (e.g. lining, pocket, hood, yoke, collar_stand).
 _SPECIALIZED_RULE_ROLES = frozenset(
@@ -623,6 +638,9 @@ class NeuralPanelClassifier(PanelClassifierBackend):
             raw_confs.append(best_conf)
 
         inferred_cat = _infer_category_from_roles(raw_roles, assembly.metadata.garment_category)
+        role_counts: Dict[str, int] = {}
+        for rr in raw_roles:
+            role_counts[rr] = role_counts.get(rr, 0) + 1
 
         results: Dict[str, PanelClassification] = {}
         for idx, panel in enumerate(assembly.panels):
@@ -643,6 +661,15 @@ class NeuralPanelClassifier(PanelClassifierBackend):
                 elif n_role == "other" and r_cls.semantic_role != "unknown" and r_cls.confidence >= 0.75:
                     use_rule = True
                     merge_reason = f"neural_other_rule_override:{r_cls.semantic_role}"
+                elif (
+                    role_counts.get(n_role, 0) > 1
+                    and n_role in _PAIRED_ROLE_FAMILIES
+                    and r_cls.semantic_role != n_role
+                    and _PAIRED_ROLE_FAMILIES.get(r_cls.semantic_role) == _PAIRED_ROLE_FAMILIES[n_role]
+                    and r_cls.confidence >= 0.70
+                ):
+                    use_rule = True
+                    merge_reason = f"twin_collision_disambig:{n_role}->{r_cls.semantic_role}"
 
             if use_rule and r_cls is not None:
                 results[pid] = PanelClassification(

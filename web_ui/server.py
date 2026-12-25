@@ -22,12 +22,22 @@ from core_engine.config import (
     get_repo_root,
     resolve_runtime_options,
 )
-from core_engine.ml.retrain import (
-    DEFAULT_MODELS_DIR,
-    RetrainInProgressError,
-    RetrainJobManager,
-    VALID_RETRAIN_MODES,
-)
+
+try:
+    from core_engine.ml.retrain import (
+        DEFAULT_MODELS_DIR,
+        RetrainInProgressError,
+        RetrainJobManager,
+        VALID_RETRAIN_MODES,
+    )
+
+    _RETRAIN_IMPORT_ERROR: Optional[str] = None
+except ImportError as _retrain_exc:
+    DEFAULT_MODELS_DIR = get_repo_root() / "models"
+    RetrainInProgressError = RuntimeError  # type: ignore[misc, assignment]
+    RetrainJobManager = None  # type: ignore[misc, assignment]
+    VALID_RETRAIN_MODES = ("feedback", "full")
+    _RETRAIN_IMPORT_ERROR = str(_retrain_exc)
 
 from .session_store import (
     ALLOWED_CATEGORIES,
@@ -35,6 +45,7 @@ from .session_store import (
     ALLOWED_SEAM_SCORERS,
     ALLOWED_VLM_PROVIDERS,
     MAX_UPLOAD_BYTES,
+    BatchJobManager,
     PanelNotFoundError,
     SeamNotFoundError,
     SessionNotFoundError,
@@ -48,8 +59,17 @@ INDEX_HTML_PATH = STATIC_DIR / "index.html"
 MAX_HTTP_BODY_BYTES = int(MAX_UPLOAD_BYTES * 1.45) + 65536
 
 
+def _is_torch_available() -> bool:
+    """Return True if PyTorch (`torch`) can actually be imported in this environment."""
+    try:
+        __import__("torch")
+        return True
+    except ImportError:
+        return False
+
+
 class WorkbenchHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer bound to a SessionStore, RetrainJobManager, and optional initial session."""
+    """ThreadingHTTPServer bound to a SessionStore, RetrainJobManager, BatchJobManager, and optional initial session."""
 
     daemon_threads = True
     allow_reuse_address = True
@@ -59,17 +79,22 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         server_address: Tuple[str, int],
         store: SessionStore,
         initial_session_id: Optional[str] = None,
-        retrain_manager: Optional[RetrainJobManager] = None,
+        retrain_manager: Optional[Any] = None,
+        batch_manager: Optional[BatchJobManager] = None,
     ) -> None:
         self.store: SessionStore = store
         self.initial_session_id: Optional[str] = initial_session_id
-        self.retrain_manager: RetrainJobManager = (
-            retrain_manager
-            if retrain_manager is not None
-            else RetrainJobManager(
+        if retrain_manager is not None:
+            self.retrain_manager: Optional[Any] = retrain_manager
+        elif RetrainJobManager is not None and _is_torch_available():
+            self.retrain_manager = RetrainJobManager(
                 feedback_jsonl_path=store.feedback_jsonl_path,
                 models_dir=DEFAULT_MODELS_DIR,
             )
+        else:
+            self.retrain_manager = None
+        self.batch_manager: BatchJobManager = (
+            batch_manager if batch_manager is not None else BatchJobManager(store)
         )
         super().__init__(server_address, WorkbenchRequestHandler)
 
@@ -225,7 +250,11 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/ml/status":
-                models_dir = self.server.retrain_manager.models_dir
+                retrain_mgr = self.server.retrain_manager
+                retrain_available = retrain_mgr is not None and _is_torch_available()
+                models_dir = (
+                    retrain_mgr.models_dir if retrain_mgr is not None else DEFAULT_MODELS_DIR
+                )
                 training_report: Optional[Dict[str, Any]] = None
                 tr_path = models_dir / "training_report.json"
                 if tr_path.is_file():
@@ -236,6 +265,12 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     HTTPStatus.OK,
                     {
+                        "retrain_available": retrain_available,
+                        "retrain_unavailable_reason": (
+                            None
+                            if retrain_available
+                            else (_RETRAIN_IMPORT_ERROR or "PyTorch (torch) is not installed")
+                        ),
                         "feedback_record_count": self.server.store.get_feedback_count(),
                         "feedback_jsonl_path": str(self.server.store.feedback_jsonl_path),
                         "models": {
@@ -247,8 +282,26 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                             "panel_role_exists": (models_dir / "panel_role.onnx").is_file(),
                         },
                         "training_report": training_report,
-                        "latest_job": self.server.retrain_manager.get_latest_job(),
+                        "latest_job": retrain_mgr.get_latest_job() if retrain_mgr is not None else None,
                     },
+                )
+                return
+
+            if path == "/api/clo-bridge/status":
+                query = parse_qs(parsed.query)
+                bridge_dir_arg = query.get("bridge_dir", [None])[0]
+                if bridge_dir_arg is not None and not bridge_dir_arg.strip():
+                    raise ValueError("bridge_dir query parameter must be non-empty when provided")
+                status_payload = self.server.store.get_clo_bridge_status(
+                    bridge_dir=bridge_dir_arg.strip() if bridge_dir_arg is not None else None
+                )
+                self._send_json(HTTPStatus.OK, status_payload)
+                return
+
+            if path == "/api/batch":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"jobs": self.server.batch_manager.list_jobs()},
                 )
                 return
 
@@ -263,7 +316,27 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 return
 
             segs = self._path_segments(path)
+            if len(segs) == 3 and segs[0] == "api" and segs[1] == "batch":
+                job_id = segs[2]
+                job = self.server.batch_manager.get_job(job_id)
+                if job is None:
+                    self._send_error_json(
+                        HTTPStatus.NOT_FOUND,
+                        f"Unknown batch job_id: {job_id!r}",
+                        "not_found",
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, job)
+                return
+
             if len(segs) == 4 and segs[0] == "api" and segs[1] == "ml" and segs[2] == "retrain":
+                if self.server.retrain_manager is None or not _is_torch_available():
+                    self._send_error_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        "Retrain orchestrator unavailable because PyTorch is not installed",
+                        "retrain_unavailable",
+                    )
+                    return
                 job_id = segs[3]
                 job = self.server.retrain_manager.get_job(job_id)
                 if job is None:
@@ -279,6 +352,33 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             if len(segs) == 3 and segs[0] == "api" and segs[1] == "sessions":
                 session = self.server.store.get_session(segs[2])
                 self._send_json(HTTPStatus.OK, session.to_payload())
+                return
+
+            if (
+                len(segs) == 4
+                and segs[0] == "api"
+                and segs[1] == "sessions"
+                and segs[3] == "preview-3d"
+            ):
+                query = parse_qs(parsed.query)
+                num_steps = 24
+                raw_steps = query.get("num_steps", [None])[0]
+                if raw_steps is not None and raw_steps.strip():
+                    try:
+                        num_steps = int(raw_steps.strip())
+                    except ValueError as exc:
+                        raise ValueError("num_steps must be an integer in [0, 200]") from exc
+                gravity_enabled = self._parse_query_bool(
+                    query.get("gravity_enabled", [None])[0],
+                    "gravity_enabled",
+                    default=True,
+                )
+                preview = self.server.store.preview_3d(
+                    segs[2],
+                    num_steps=num_steps,
+                    gravity_enabled=True if gravity_enabled is None else gravity_enabled,
+                )
+                self._send_json(HTTPStatus.OK, preview)
                 return
 
             if (
@@ -318,6 +418,147 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
         segs = self._path_segments(path)
 
         try:
+            # POST /api/sessions/<id>/preview-3d
+            if (
+                len(segs) == 4
+                and segs[0] == "api"
+                and segs[1] == "sessions"
+                and segs[3] == "preview-3d"
+            ):
+                body = self._read_optional_json_object()
+                allowed_keys = {"num_steps", "gravity_enabled"}
+                unknown = set(body.keys()) - allowed_keys
+                if unknown:
+                    raise ValueError(f"Unsupported preview-3d options: {sorted(unknown)}")
+                num_steps = body.get("num_steps", 24)
+                gravity_enabled = body.get("gravity_enabled", True)
+                preview = self.server.store.preview_3d(
+                    segs[2],
+                    num_steps=num_steps,
+                    gravity_enabled=gravity_enabled,
+                )
+                self._send_json(HTTPStatus.OK, preview)
+                return
+
+            # POST /api/sessions/<id>/seams
+            if (
+                len(segs) == 4
+                and segs[0] == "api"
+                and segs[1] == "sessions"
+                and segs[3] == "seams"
+            ):
+                body = self._read_json_object()
+                allowed_keys = {
+                    "first",
+                    "second",
+                    "name",
+                    "fold_angle",
+                    "fold_strength",
+                    "is_turned",
+                }
+                unknown = set(body.keys()) - allowed_keys
+                if unknown:
+                    raise ValueError(f"Unsupported add-seam fields: {sorted(unknown)}")
+                if "first" not in body or "second" not in body:
+                    raise ValueError("POST /api/sessions/<id>/seams requires 'first' and 'second'")
+
+                session, created_seam_id = self.server.store.add_seam(
+                    segs[2],
+                    first=body["first"],
+                    second=body["second"],
+                    name=body.get("name"),
+                    fold_angle=body.get("fold_angle", 180),
+                    fold_strength=body.get("fold_strength", 5),
+                    is_turned=body.get("is_turned", False),
+                )
+                payload = session.to_payload()
+                payload["created_seam_id"] = created_seam_id
+                self._send_json(HTTPStatus.CREATED, payload)
+                return
+
+            # POST /api/sessions/<id>/push-to-clo
+            if (
+                len(segs) == 4
+                and segs[0] == "api"
+                and segs[1] == "sessions"
+                and segs[3] == "push-to-clo"
+            ):
+                body = self._read_optional_json_object()
+                allowed_keys = {"bridge_dir", "simulate_steps", "allow_append"}
+                unknown = set(body.keys()) - allowed_keys
+                if unknown:
+                    raise ValueError(f"Unsupported push-to-clo options: {sorted(unknown)}")
+                bdir_raw = body.get("bridge_dir")
+                if bdir_raw is not None and not isinstance(bdir_raw, str):
+                    raise ValueError("bridge_dir must be a string or null")
+                result = self.server.store.push_session_to_clo(
+                    segs[2],
+                    bridge_dir=bdir_raw,
+                    simulate_steps=body.get("simulate_steps", 50),
+                    allow_append=body.get("allow_append", False),
+                )
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            # POST /api/batch
+            if path == "/api/batch":
+                body = self._read_json_object()
+                allowed_keys = {
+                    "input_dir",
+                    "output_dir",
+                    "category",
+                    "mode",
+                    "vlm_provider",
+                    "seam_scorer",
+                    "neural",
+                    "auto_repair",
+                    "recursive",
+                    "render_diagnostic",
+                    "background",
+                }
+                unknown = set(body.keys()) - allowed_keys
+                if unknown:
+                    raise ValueError(f"Unsupported batch options: {sorted(unknown)}")
+                if "input_dir" not in body or "output_dir" not in body:
+                    raise ValueError("POST /api/batch requires 'input_dir' and 'output_dir'")
+
+                category = body.get("category", "auto")
+                if not isinstance(category, str):
+                    raise ValueError("category must be a string")
+                mode = body.get("mode")
+                if mode is not None and not isinstance(mode, str):
+                    raise ValueError("mode must be a string or null")
+                vlm_provider = body.get("vlm_provider")
+                if vlm_provider is not None and not isinstance(vlm_provider, str):
+                    raise ValueError("vlm_provider must be a string or null")
+                seam_scorer = body.get("seam_scorer")
+                if seam_scorer is not None and not isinstance(seam_scorer, str):
+                    raise ValueError("seam_scorer must be a string or null")
+                neural = body.get("neural")
+                if neural is not None and not isinstance(neural, bool):
+                    raise ValueError("neural must be a boolean or null")
+
+                background = body.get("background", False)
+                if not isinstance(background, bool):
+                    raise ValueError("background must be a boolean")
+
+                job = self.server.batch_manager.start_job(
+                    input_dir=body["input_dir"],
+                    output_dir=body["output_dir"],
+                    category=category,
+                    mode=mode,
+                    vlm_provider=vlm_provider,
+                    seam_scorer=seam_scorer,
+                    neural=neural,
+                    auto_repair=body.get("auto_repair", True),
+                    recursive=body.get("recursive", False),
+                    render_diagnostic=body.get("render_diagnostic", False),
+                    background=background,
+                )
+                status_code = HTTPStatus.ACCEPTED if background else HTTPStatus.OK
+                self._send_json(status_code, job)
+                return
+
             # POST /api/sessions/<id>/repair
             if (
                 len(segs) == 4
@@ -368,6 +609,13 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
             # POST /api/ml/retrain
             if path == "/api/ml/retrain":
                 body = self._read_optional_json_object()
+                if self.server.retrain_manager is None or not _is_torch_available():
+                    self._send_error_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        "Retrain orchestrator unavailable because PyTorch is not installed",
+                        "retrain_unavailable",
+                    )
+                    return
                 allowed_keys = {"mode", "epochs", "background"}
                 unknown = set(body.keys()) - allowed_keys
                 if unknown:
@@ -610,6 +858,8 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_object()
 
                 allowed_keys = {
+                    "first",
+                    "second",
                     "flip_second_direction",
                     "flip_first_direction",
                     "fold_angle",
@@ -632,6 +882,8 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                     fold_strength=body.get("fold_strength"),
                     is_turned=body.get("is_turned"),
                     delete=body.get("delete", False),
+                    first=body.get("first"),
+                    second=body.get("second"),
                 )
                 self._send_json(HTTPStatus.OK, session.to_payload())
                 return
@@ -665,7 +917,8 @@ def create_server(
     mode: Optional[str] = None,
     config_path: Optional[Union[str, Path]] = None,
     feedback_jsonl_path: Optional[Union[str, Path]] = None,
-    retrain_manager: Optional[RetrainJobManager] = None,
+    retrain_manager: Optional[Any] = None,
+    batch_manager: Optional[BatchJobManager] = None,
 ) -> WorkbenchHTTPServer:
     """Create a configured `WorkbenchHTTPServer` bound strictly to `host:port`."""
     resolved_store = (
@@ -695,6 +948,7 @@ def create_server(
         store=resolved_store,
         initial_session_id=initial_session_id,
         retrain_manager=retrain_manager,
+        batch_manager=batch_manager,
     )
 
 

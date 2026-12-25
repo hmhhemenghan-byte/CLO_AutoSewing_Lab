@@ -16,7 +16,7 @@ import random
 import re
 import struct
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import urllib.request
 
 import numpy as np
@@ -868,6 +868,7 @@ def fetch_gcd_specs_jsonl(
     max_bytes_per_batch: int = 96 * 1024 * 1024,
     timeout: int = 60,
     verbose: bool = True,
+    append_existing: bool = False,
 ) -> Dict[str, Any]:
     """
     Extract ONLY `kind == 'specification'` JSON rows from
@@ -880,14 +881,39 @@ def fetch_gcd_specs_jsonl(
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    seen_ids: set[str] = set()
+    seen_ids: Set[str] = set()
     extracted = 0
+    if append_existing and out_path.is_file():
+        with out_path.open("r", encoding="utf-8") as fin:
+            for line in fin:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                    gid = str(rec.get("id", ""))
+                    if gid:
+                        seen_ids.add(gid)
+                        extracted += 1
+                except Exception:
+                    continue
+
+    if extracted >= target_garments:
+        return {
+            "output_path": str(out_path),
+            "extracted_count": extracted,
+            "batches_used": [],
+            "errors": [],
+        }
+
     batches_used: List[str] = []
     errors: List[str] = []
 
-    per_batch_cap = max(140, int(math.ceil(target_garments / max(1, len(batch_indices)))) + 40)
+    needed = max(1, target_garments - extracted)
+    per_batch_cap = max(140, int(math.ceil(needed / max(1, len(batch_indices)))) + 40)
 
-    with out_path.open("w", encoding="utf-8") as fout:
+    file_mode = "a" if (append_existing and out_path.is_file()) else "w"
+    with out_path.open(file_mode, encoding="utf-8") as fout:
         with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
             futures = {
                 pool.submit(
@@ -1297,6 +1323,340 @@ def _build_parametric_dress(rng: random.Random, idx: int) -> ParsedGarmentSample
     )
 
 
+def _segment_end_tangent(span: CurveSpan, at_start: bool) -> Optional[Tuple[float, float]]:
+    pts = sample_curve_span(span, samples_per_span=8)
+    if len(pts) < 2:
+        return None
+    if at_start:
+        dx = float(pts[1][0] - pts[0][0])
+        dy = float(pts[1][1] - pts[0][1])
+    else:
+        dx = float(pts[-1][0] - pts[-2][0])
+        dy = float(pts[-1][1] - pts[-2][1])
+    norm = math.hypot(dx, dy)
+    if norm <= 1e-6:
+        return None
+    return (dx / norm, dy / norm)
+
+
+def _merge_adjacent_panel_edges(
+    panel: PanelIR,
+    spans: Sequence[CurveSpan],
+    i: int,
+    j: int,
+) -> Optional[Tuple[PanelIR, List[CurveSpan], Dict[int, int]]]:
+    """
+    Merge adjacent outer edges `i` and `j` (where `j == (i + 1) % n`) on `panel`,
+    dropping the shared interior vertex and remapping remaining vertex & segment indices.
+    """
+    n = len(panel.segments)
+    if n < 4 or len(spans) != n:
+        return None
+    if any(s.is_internal for s in panel.segments):
+        return None
+    seg_i = panel.segments[i]
+    seg_j = panel.segments[j]
+    if seg_i.end_vertex != seg_j.start_vertex:
+        return None
+    v_mid = seg_i.end_vertex
+    if not (0 <= v_mid < len(panel.vertices)):
+        return None
+
+    # Ensure no other segment references v_mid
+    for k, seg in enumerate(panel.segments):
+        if k in (i, j):
+            continue
+        if seg.start_vertex == v_mid or seg.end_vertex == v_mid:
+            return None
+
+    old_to_new_vert: Dict[int, int] = {}
+    new_vertices: List[Vertex2D] = []
+    for old_idx, v in enumerate(panel.vertices):
+        if old_idx == v_mid:
+            continue
+        old_to_new_vert[old_idx] = len(new_vertices)
+        new_vertices.append(
+            Vertex2D(
+                x=v.x,
+                y=v.y,
+                vertex_type=v.vertex_type,
+                is_sewing_split_point=v.is_sewing_split_point,
+            )
+        )
+
+    # Sample both spans and concatenate into one smooth polyline CurveSpan
+    pts_i = sample_curve_span(spans[i], samples_per_span=12)
+    pts_j = sample_curve_span(spans[j], samples_per_span=12)
+    merged_pts: List[Tuple[float, float]] = [(float(p[0]), float(p[1])) for p in pts_i]
+    for p in pts_j[1:]:
+        merged_pts.append((float(p[0]), float(p[1])))
+    if len(merged_pts) < 2:
+        return None
+
+    merged_arc = max(0.0, float(seg_i.arc_length_mm) + float(seg_j.arc_length_mm))
+    new_start_v = old_to_new_vert[seg_i.start_vertex]
+    new_end_v = old_to_new_vert[seg_j.end_vertex]
+
+    old_to_new_seg: Dict[int, int] = {}
+    new_segments: List[EdgeSegment] = []
+    new_spans: List[CurveSpan] = []
+
+    if j == i + 1:
+        order: List[Tuple[str, int]] = []
+        for k in range(n):
+            if k < i:
+                order.append(("orig", k))
+            elif k == i:
+                order.append(("merged", i))
+            elif k == j:
+                continue
+            else:
+                order.append(("orig", k))
+    elif i == n - 1 and j == 0:
+        order = [("merged", i)] + [("orig", k) for k in range(1, n - 1)]
+    else:
+        return None
+
+    for new_idx, (kind, orig_idx) in enumerate(order):
+        if kind == "merged":
+            old_to_new_seg[i] = new_idx
+            old_to_new_seg[j] = new_idx
+            new_segments.append(
+                EdgeSegment(
+                    segment_index=new_idx,
+                    start_vertex=new_start_v,
+                    end_vertex=new_end_v,
+                    arc_length_mm=merged_arc,
+                    is_internal=False,
+                )
+            )
+            new_spans.append(CurveSpan(new_idx, "polyline", merged_pts))
+        else:
+            old_to_new_seg[orig_idx] = new_idx
+            s_old = panel.segments[orig_idx]
+            sp_old = spans[orig_idx]
+            new_segments.append(
+                EdgeSegment(
+                    segment_index=new_idx,
+                    start_vertex=old_to_new_vert[s_old.start_vertex],
+                    end_vertex=old_to_new_vert[s_old.end_vertex],
+                    arc_length_mm=s_old.arc_length_mm,
+                    is_internal=False,
+                )
+            )
+            new_spans.append(
+                CurveSpan(new_idx, sp_old.kind, list(sp_old.points))
+            )
+
+    new_panel = PanelIR(
+        panel_id=panel.panel_id,
+        name=panel.name,
+        semantic_role=panel.semantic_role,
+        side=panel.side,
+        vertices=new_vertices,
+        segments=new_segments,
+        notches=[
+            Notch2D(x=nt.x, y=nt.y, notch_type=nt.notch_type, segment_index=None)
+            for nt in panel.notches
+        ],
+        grainline=panel.grainline,
+        arrangement=panel.arrangement,
+    )
+    return new_panel, new_spans, old_to_new_seg
+
+
+def augment_multi_edge_merge(
+    samples: Sequence[ParsedGarmentSample],
+    *,
+    fraction: float = 0.35,
+    seed: int = 42,
+) -> List[ParsedGarmentSample]:
+    """
+    M-E.GarmentCodeData-inspired multi-edge merge augmentation.
+
+    Deterministically selects `fraction` of garments, merges adjacent smooth
+    or shared-partner boundary segments on 1-2 panels per garment, drops the
+    interior vertex cleanly, remaps `stitches` onto the composite edge index
+    when arc-length compatible (filtering inconsistent merges), and re-extracts
+    24-D edge + 48-D panel features (`source="me_gcd_merged"`).
+    """
+    if not samples or fraction <= 0.0:
+        return []
+
+    rng = random.Random(int(seed))
+    n_target = min(len(samples), max(1, int(round(len(samples) * float(fraction)))))
+    indices = list(range(len(samples)))
+    rng.shuffle(indices)
+
+    augmented: List[ParsedGarmentSample] = []
+
+    for g_idx in indices:
+        if len(augmented) >= n_target:
+            break
+        src_sample = samples[g_idx]
+
+        # Build stitch partner lookup per (panel_id, edge_idx)
+        edge_partners: Dict[Tuple[str, int], Set[Tuple[str, int]]] = {}
+        for pa, ea, pb, eb in src_sample.stitches:
+            edge_partners.setdefault((pa, ea), set()).add((pb, eb))
+            edge_partners.setdefault((pb, eb), set()).add((pa, ea))
+
+        # Rank candidate panels and adjacent edge pairs (i, j)
+        panel_candidates: List[Tuple[int, str, int, int]] = []
+        for panel in src_sample.assembly.panels:
+            n_seg = len(panel.segments)
+            spans = src_sample.context.panel_curves.get(panel.panel_id)
+            if n_seg < 4 or not spans or len(spans) != n_seg:
+                continue
+            if any(s.is_internal for s in panel.segments):
+                continue
+
+            best_pair: Optional[Tuple[float, int, int]] = None
+            for i in range(n_seg):
+                j = (i + 1) % n_seg
+                si = panel.segments[i]
+                sj = panel.segments[j]
+                if si.end_vertex != sj.start_vertex:
+                    continue
+                t1 = _segment_end_tangent(spans[i], at_start=False)
+                t2 = _segment_end_tangent(spans[j], at_start=True)
+                if t1 is None or t2 is None:
+                    continue
+                cos_ang = t1[0] * t2[0] + t1[1] * t2[1]
+                # Require smooth or moderate bend (avoid sharp > 105 deg corners)
+                if cos_ang < -0.25:
+                    continue
+
+                pi_partners = edge_partners.get((panel.panel_id, i), set())
+                pj_partners = edge_partners.get((panel.panel_id, j), set())
+                shared_partner = bool(pi_partners & pj_partners)
+                both_unstitched = (not pi_partners) and (not pj_partners)
+                # Prefer shared-partner 2-to-1 merges, then unstitched merges
+                if shared_partner:
+                    score = cos_ang + 3.0
+                elif both_unstitched:
+                    score = cos_ang + 1.5
+                else:
+                    score = cos_ang - 0.5
+                if best_pair is None or score > best_pair[0]:
+                    best_pair = (score, i, j)
+
+            if best_pair is not None:
+                panel_candidates.append(
+                    (int(round(best_pair[0] * 1000)), panel.panel_id, best_pair[1], best_pair[2])
+                )
+
+        if not panel_candidates:
+            continue
+
+        # Merge up to 2 panels per garment for realistic multi-edge diversity
+        panel_candidates.sort(key=lambda x: x[0], reverse=True)
+        n_merge_panels = 1 if len(panel_candidates) == 1 else rng.choice([1, 2])
+        chosen = {pid: (i, j) for _, pid, i, j in panel_candidates[:n_merge_panels]}
+
+        new_panels: List[PanelIR] = []
+        new_curves: Dict[str, List[CurveSpan]] = {}
+        seg_remap: Dict[str, Dict[int, int]] = {}
+        merged_edges_set: Set[Tuple[str, int]] = set()
+        panel_seg_lengths: Dict[str, List[float]] = {}
+        did_merge = False
+
+        for panel in src_sample.assembly.panels:
+            pid = panel.panel_id
+            orig_spans = src_sample.context.panel_curves.get(pid, [])
+            if pid in chosen:
+                ei, ej = chosen[pid]
+                merged_res = _merge_adjacent_panel_edges(panel, orig_spans, ei, ej)
+                if merged_res is not None:
+                    new_p, new_sp, rmap = merged_res
+                    new_panels.append(new_p)
+                    new_curves[pid] = new_sp
+                    seg_remap[pid] = rmap
+                    merged_edges_set.add((pid, rmap[ei]))
+                    panel_seg_lengths[pid] = [s.arc_length_mm for s in new_p.segments]
+                    did_merge = True
+                    continue
+
+            # Deep copy unmerged panel & curves
+            new_p = PanelIR.from_dict(panel.to_dict())
+            new_panels.append(new_p)
+            new_curves[pid] = [CurveSpan(sp.segment_index, sp.kind, list(sp.points)) for sp in orig_spans]
+            seg_remap[pid] = {s.segment_index: s.segment_index for s in new_p.segments}
+            panel_seg_lengths[pid] = [s.arc_length_mm for s in new_p.segments]
+
+        if not did_merge:
+            continue
+
+        # Remap stitches cleanly and check arc-length consistency
+        remapped_stitches: List[Tuple[str, int, str, int]] = []
+        seen_stitch_keys: Set[Tuple[Tuple[str, int], Tuple[str, int]]] = set()
+        new_seams: List[SeamPair] = []
+        has_inconsistent_merge_stitch = False
+
+        for pa, ea, pb, eb in src_sample.stitches:
+            if pa not in seg_remap or pb not in seg_remap:
+                continue
+            if ea not in seg_remap[pa] or eb not in seg_remap[pb]:
+                continue
+            na = seg_remap[pa][ea]
+            nb = seg_remap[pb][eb]
+            if pa == pb and na == nb:
+                continue
+            la = panel_seg_lengths[pa][na]
+            lb = panel_seg_lengths[pb][nb]
+            touches_merged = ((pa, na) in merged_edges_set) or ((pb, nb) in merged_edges_set)
+            if touches_merged:
+                diff_ratio = abs(la - lb) / max(la, lb, 1.0)
+                if diff_ratio > 0.25:
+                    has_inconsistent_merge_stitch = True
+                    continue
+
+            ka, kb = (pa, na), (pb, nb)
+            canon = (ka, kb) if ka <= kb else (kb, ka)
+            if canon in seen_stitch_keys:
+                continue
+            seen_stitch_keys.add(canon)
+            remapped_stitches.append((pa, na, pb, nb))
+            new_seams.append(
+                SeamPair(
+                    seam_id=f"me_seam_{len(new_seams) + 1:03d}",
+                    panel_a=pa,
+                    segment_a=na,
+                    panel_b=pb,
+                    segment_b=nb,
+                    direction_a=True,
+                    direction_b=False,
+                    seam_type="outline_outline",
+                    confidence=1.0,
+                    evidence=["me_gcd_merged"],
+                )
+            )
+
+        consistency_flag = "consistent" if not has_inconsistent_merge_stitch else "partial_inconsistent"
+        assembly = GarmentAssembly(
+            metadata=AssemblyMetadata(
+                source_format=src_sample.assembly.metadata.source_format,
+                garment_category=src_sample.assembly.metadata.garment_category,
+                units=src_sample.assembly.metadata.units,
+                notes=f"source=me_gcd_merged;base={src_sample.garment_id};seam_consistency={consistency_flag}",
+            ),
+            panels=new_panels,
+            seams=new_seams,
+        )
+        aug_sample = ParsedGarmentSample(
+            garment_id=f"{src_sample.garment_id}__me_merged",
+            source="me_gcd_merged",
+            assembly=assembly,
+            context=AssemblyContext(panel_curves=new_curves),
+            panel_roles=dict(src_sample.panel_roles),
+            stitches=remapped_stitches,
+        )
+        extract_sample_features(aug_sample)
+        augmented.append(aug_sample)
+
+    return augmented
+
+
 def generate_parametric_garments(
     count: int = 400,
     *,
@@ -1326,6 +1686,7 @@ __all__ = [
     "HF_GCD_PARQUET_BASE_URL",
     "HttpRangeFile",
     "ParsedGarmentSample",
+    "augment_multi_edge_merge",
     "extract_sample_features",
     "fetch_gcd_specs_jsonl",
     "generate_parametric_garments",

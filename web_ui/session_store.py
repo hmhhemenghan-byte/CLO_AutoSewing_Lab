@@ -13,12 +13,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
 import tempfile
 import threading
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import uuid
+
+if TYPE_CHECKING:
+    from core_engine.ml.feedback_store import FeedbackRecord, FeedbackStore
 
 from core_engine.adapters import CLO3DAdapter
 from core_engine.config import (
@@ -44,15 +48,15 @@ from core_engine.ir import (
     ArrangementSpec,
     AssemblyContext,
     CurveSpan,
+    FoldSpec,
     GarmentAssembly,
     InternalShape2D,
     NormalizedInterval,
     PanelIR,
     SeamIntervalPair,
+    SeamPair,
 )
-from core_engine.ml import FeedbackRecord, FeedbackStore
 from core_engine.physics import AvatarProxy, audit_assembly_physics, auto_repair_assembly
-from core_engine.pipeline import run_auto_sewing_pipeline
 from core_engine.semantics import (
     AvatarPointInfo,
     compute_confidence_triage,
@@ -66,6 +70,8 @@ ALLOWED_VLM_PROVIDERS: Tuple[str, ...] = VALID_VLM_PROVIDERS
 ALLOWED_SEAM_SCORERS: Tuple[str, ...] = VALID_SEAM_SCORERS
 ALLOWED_MODES: Tuple[str, ...] = VALID_MODES
 MAX_UPLOAD_BYTES: int = 25 * 1024 * 1024  # 25 MiB
+CLO_READONLY_INSTALL_DIR: Path = Path(r"H:\Program Files\CLO Standalone OnlineAuth")
+BRIDGE_HEARTBEAT_TTL_SEC: float = 10.0
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -146,6 +152,161 @@ def _validate_int_param(
     if max_val is not None and val > max_val:
         raise ValueError(f"{name} must be <= {max_val}, got {val}")
     return val
+
+
+def _validate_param_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite number in [0.0, 1.0]")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+        raise ValueError(f"{name} must be in [0.0, 1.0], got {fval}")
+    return fval
+
+
+def _assert_outside_clo_install(path: Union[str, Path], field_name: str) -> Path:
+    raw = str(path or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError(f"{field_name} must be a non-empty valid path")
+    resolved = Path(raw).expanduser().resolve()
+    clo_root = CLO_READONLY_INSTALL_DIR.resolve()
+    norm_target = os.path.normcase(os.path.abspath(str(resolved)))
+    norm_clo = os.path.normcase(os.path.abspath(str(clo_root)))
+    try:
+        common = os.path.commonpath([norm_target, norm_clo])
+    except ValueError:
+        common = ""
+    if common == norm_clo:
+        raise ValueError(
+            f"{field_name} must not point inside read-only CLO installation directory ({CLO_READONLY_INSTALL_DIR})"
+        )
+    return resolved
+
+
+def _atomic_write_json(target_path: Path, payload: Any) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f"{target_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(str(tmp_path), str(target_path))
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    txt = raw.strip()
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _resolve_segment_for_interval(
+    panel: PanelIR,
+    context: AssemblyContext,
+    start_param: float,
+    end_param: float,
+    *,
+    fallback_segment: int = 0,
+) -> int:
+    outer_segs = [s for s in panel.segments if not s.is_internal]
+    if not outer_segs:
+        return fallback_segment
+    try:
+        contour = build_panel_contour(panel, context.panel_curves.get(panel.panel_id))
+    except Exception:
+        return fallback_segment
+
+    ranges = getattr(contour, "segment_param_ranges", None) or {}
+    if not ranges:
+        return fallback_segment
+
+    lo = min(start_param, end_param)
+    hi = max(start_param, end_param)
+    best_seg: Optional[int] = None
+    best_overlap = -1.0
+
+    for seg_idx, (s0, s1) in ranges.items():
+        seg_lo = min(float(s0), float(s1))
+        seg_hi = max(float(s0), float(s1))
+        overlap = max(0.0, min(hi, seg_hi) - max(lo, seg_lo))
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_seg = int(seg_idx)
+
+    if best_seg is not None and best_overlap > 1e-9:
+        return best_seg
+
+    # Fallback: midpoint lookup when interval span has zero overlap
+    mid = 0.5 * (lo + hi)
+    best_dist = float("inf")
+    for seg_idx, (s0, s1) in ranges.items():
+        seg_lo = min(float(s0), float(s1))
+        seg_hi = max(float(s0), float(s1))
+        if seg_lo - 1e-9 <= mid <= seg_hi + 1e-9:
+            return int(seg_idx)
+        dist = min(abs(mid - seg_lo), abs(mid - seg_hi))
+        if dist < best_dist:
+            best_dist = dist
+            best_seg = int(seg_idx)
+
+    return best_seg if best_seg is not None else fallback_segment
+
+
+def _parse_endpoint_interval_update(
+    raw: Any,
+    side_label: str,
+    *,
+    current_direction: Optional[bool] = None,
+    require_nonzero_span: bool = False,
+) -> Tuple[float, float, bool]:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{side_label} must be a JSON object")
+    allowed = {"start_param", "end_param", "direction"}
+    unknown = set(raw.keys()) - allowed
+    if unknown:
+        raise ValueError(f"Unsupported {side_label} fields: {sorted(unknown)}")
+    if "start_param" not in raw or "end_param" not in raw:
+        raise ValueError(f"{side_label} requires start_param and end_param")
+
+    start_p = _validate_param_float(raw["start_param"], f"{side_label}.start_param")
+    end_p = _validate_param_float(raw["end_param"], f"{side_label}.end_param")
+
+    if require_nonzero_span and abs(end_p - start_p) <= 1e-4:
+        raise ValueError(f"{side_label} must have a non-zero span (|end_param - start_param| > 1e-4)")
+
+    if "direction" in raw and raw["direction"] is not None:
+        if not isinstance(raw["direction"], bool):
+            raise ValueError(f"{side_label}.direction must be a boolean")
+        direction = bool(raw["direction"])
+    else:
+        if abs(end_p - start_p) <= 1e-9 and current_direction is not None:
+            direction = current_direction
+        else:
+            direction = start_p <= end_p
+
+    if direction and start_p > end_p:
+        raise ValueError(
+            f"{side_label} with direction=True requires start_param <= end_param ({start_p} > {end_p})"
+        )
+    if not direction and start_p < end_p:
+        raise ValueError(
+            f"{side_label} with direction=False requires start_param >= end_param ({start_p} < {end_p})"
+        )
+    return start_p, end_p, direction
 
 
 def _panel_outline_points(
@@ -613,20 +774,20 @@ class SessionStore:
             self._explicit_config_path = False
 
         if feedback_store is not None:
-            self.feedback_store: Optional[FeedbackStore] = feedback_store
+            self._feedback_store: Optional[FeedbackStore] = feedback_store
             self.feedback_jsonl_path: Path = Path(feedback_store.jsonl_path)
         elif feedback_jsonl_path is not None:
             fb_p = _resolve_repo_relative_path(feedback_jsonl_path, self._repo_root)
             self.feedback_jsonl_path = fb_p
-            self.feedback_store = FeedbackStore(fb_p)
+            self._feedback_store = None
         elif self._custom_storage_dir:
             fb_p = (self.storage_dir / "feedback" / "corrections.jsonl").resolve()
             self.feedback_jsonl_path = fb_p
-            self.feedback_store = FeedbackStore(fb_p)
+            self._feedback_store = None
         else:
             fb_p = resolve_feedback_path(self.config_path, repo_root=self._repo_root)
             self.feedback_jsonl_path = fb_p
-            self.feedback_store = FeedbackStore(fb_p)
+            self._feedback_store = None
 
         self._avatar_points: Dict[str, AvatarPointInfo] = load_avatar_arrangement_points(
             self.arrangement_list_path
@@ -637,8 +798,18 @@ class SessionStore:
         self._available_roles: Tuple[str, ...] = tuple(roles)
         self._adapter = CLO3DAdapter()
 
+    @property
+    def feedback_store(self) -> Optional[FeedbackStore]:
+        if self._feedback_store is None:
+            from core_engine.ml.feedback_store import FeedbackStore as _FeedbackStore
+
+            self._feedback_store = _FeedbackStore(self.feedback_jsonl_path)
+        return self._feedback_store
+
     def get_feedback_count(self) -> int:
         """Return total number of records currently stored in `self.feedback_store`."""
+        if not self.feedback_jsonl_path.is_file():
+            return 0
         store = self.feedback_store
         if store is None or not store.jsonl_path.is_file():
             return 0
@@ -870,6 +1041,8 @@ class SessionStore:
         self._validate_session_id(sid)
 
         cfg = self.get_config()
+        from core_engine.pipeline import run_auto_sewing_pipeline
+
         with ollama_env_context(cfg, enabled=(opts["vlm_provider"] == "ollama")):
             pipe = run_auto_sewing_pipeline(
                 src,
@@ -1178,10 +1351,12 @@ class SessionStore:
         fold_strength: Optional[int] = None,
         is_turned: Optional[bool] = None,
         delete: bool = False,
+        first: Optional[Mapping[str, Any]] = None,
+        second: Optional[Mapping[str, Any]] = None,
     ) -> WorkbenchSession:
         """
-        Flip seam direction (swapping `start_param`/`end_param`), update `FoldSpec`,
-        or delete a seam; re-validate and re-emit lossless CLO PatternJSON.
+        Flip seam direction, update endpoint `[start_param, end_param]` intervals,
+        update `FoldSpec`, or delete a seam; re-validate and re-emit lossless CLO PatternJSON.
         """
         sid = self._validate_session_id(session_id)
 
@@ -1199,6 +1374,10 @@ class SessionStore:
             )
         if is_turned is not None and not isinstance(is_turned, bool):
             raise ValueError("is_turned must be a boolean")
+        if first is not None and not isinstance(first, Mapping):
+            raise ValueError("first must be a JSON object")
+        if second is not None and not isinstance(second, Mapping):
+            raise ValueError("second must be a JSON object")
 
         with self._lock:
             session = self._sessions.get(sid)
@@ -1214,8 +1393,14 @@ class SessionStore:
                     f"Unknown seam_id {seam_id!r} in session {sid!r}"
                 )
 
+            if (first is not None or second is not None) and not matching_intervals:
+                raise ValueError(
+                    f"Seam {seam_id!r} has no normalized interval metadata to update"
+                )
+
             prev_intervals = copy.deepcopy(session.context.seam_intervals)
             prev_seams = copy.deepcopy(session.assembly.seams)
+            panels_by_id = {p.panel_id: p for p in session.assembly.panels}
 
             try:
                 if delete:
@@ -1231,7 +1416,54 @@ class SessionStore:
                         for sp in matching_intervals
                         if sp.group_key is not None
                     }
+                    updated_first_seg: Optional[int] = None
+                    updated_second_seg: Optional[int] = None
+                    updated_first_dir: Optional[bool] = None
+                    updated_second_dir: Optional[bool] = None
+
                     for sp in matching_intervals:
+                        if first is not None:
+                            s1, e1, d1 = _parse_endpoint_interval_update(
+                                first,
+                                "first",
+                                current_direction=sp.first.direction,
+                                require_nonzero_span=False,
+                            )
+                            sp.first.start_param = s1
+                            sp.first.end_param = e1
+                            sp.first.direction = d1
+                            sp.first.validate()
+                            if not sp.first.is_internal and sp.first.panel_id in panels_by_id:
+                                cur_seg_a = matching_seams[0].segment_a if matching_seams else 0
+                                updated_first_seg = _resolve_segment_for_interval(
+                                    panels_by_id[sp.first.panel_id],
+                                    session.context,
+                                    s1,
+                                    e1,
+                                    fallback_segment=cur_seg_a,
+                                )
+
+                        if second is not None:
+                            s2, e2, d2 = _parse_endpoint_interval_update(
+                                second,
+                                "second",
+                                current_direction=sp.second.direction,
+                                require_nonzero_span=False,
+                            )
+                            sp.second.start_param = s2
+                            sp.second.end_param = e2
+                            sp.second.direction = d2
+                            sp.second.validate()
+                            if not sp.second.is_internal and sp.second.panel_id in panels_by_id:
+                                cur_seg_b = matching_seams[0].segment_b if matching_seams else 0
+                                updated_second_seg = _resolve_segment_for_interval(
+                                    panels_by_id[sp.second.panel_id],
+                                    session.context,
+                                    s2,
+                                    e2,
+                                    fallback_segment=cur_seg_b,
+                                )
+
                         if flip_first_direction:
                             old_s, old_e = sp.first.start_param, sp.first.end_param
                             sp.first.direction = not sp.first.direction
@@ -1242,6 +1474,10 @@ class SessionStore:
                             sp.second.direction = not sp.second.direction
                             sp.second.start_param, sp.second.end_param = old_e, old_s
                             sp.second.validate()
+
+                        updated_first_dir = sp.first.direction
+                        updated_second_dir = sp.second.direction
+
                         if fold_angle is not None:
                             sp.fold.angle = fold_angle
                         if fold_strength is not None:
@@ -1250,7 +1486,9 @@ class SessionStore:
                             sp.fold.is_turned = is_turned
                         sp.fold.validate()
                         if (
-                            flip_first_direction
+                            first is not None
+                            or second is not None
+                            or flip_first_direction
                             or flip_second_direction
                             or fold_angle is not None
                             or fold_strength is not None
@@ -1276,12 +1514,25 @@ class SessionStore:
                                 sp.fold.validate()
 
                     for seam in matching_seams:
-                        if flip_first_direction:
+                        if updated_first_dir is not None:
+                            seam.direction_a = updated_first_dir
+                        elif flip_first_direction:
                             seam.direction_a = not seam.direction_a
-                        if flip_second_direction:
+
+                        if updated_second_dir is not None:
+                            seam.direction_b = updated_second_dir
+                        elif flip_second_direction:
                             seam.direction_b = not seam.direction_b
+
+                        if updated_first_seg is not None:
+                            seam.segment_a = updated_first_seg
+                        if updated_second_seg is not None:
+                            seam.segment_b = updated_second_seg
+
                         if (
-                            flip_first_direction
+                            first is not None
+                            or second is not None
+                            or flip_first_direction
                             or flip_second_direction
                             or fold_angle is not None
                             or fold_strength is not None
@@ -1300,6 +1551,8 @@ class SessionStore:
                         "action": "delete_seam" if delete else "update_seam",
                         "seam_id": seam_id,
                         "changes": {
+                            "first": dict(first) if first is not None else None,
+                            "second": dict(second) if second is not None else None,
                             "flip_first_direction": flip_first_direction,
                             "flip_second_direction": flip_second_direction,
                             "fold_angle": fold_angle,
@@ -1316,6 +1569,354 @@ class SessionStore:
                 raise
 
             return session
+
+    def add_seam(
+        self,
+        session_id: str,
+        *,
+        first: Mapping[str, Any],
+        second: Mapping[str, Any],
+        name: Optional[str] = None,
+        fold_angle: int = 180,
+        fold_strength: int = 5,
+        is_turned: bool = False,
+    ) -> Tuple[WorkbenchSession, str]:
+        """
+        Create a new outer boundary seam (`is_internal=False`) connecting two intervals,
+        syncing `SeamPair` and `SeamIntervalPair`, re-validating and re-emitting CLO PatternJSON.
+        """
+        sid = self._validate_session_id(session_id)
+        if not isinstance(first, Mapping):
+            raise ValueError("first must be a JSON object")
+        if not isinstance(second, Mapping):
+            raise ValueError("second must be a JSON object")
+
+        allowed_ep_keys = {"panel_id", "start_param", "end_param", "direction"}
+        for side_lbl, ep in (("first", first), ("second", second)):
+            unknown_ep = set(ep.keys()) - allowed_ep_keys
+            if unknown_ep:
+                raise ValueError(f"Unsupported {side_lbl} fields: {sorted(unknown_ep)}")
+            if not isinstance(ep.get("panel_id"), str) or not str(ep.get("panel_id")).strip():
+                raise ValueError(f"{side_lbl}.panel_id must be a non-empty string")
+
+        panel_a_id = str(first["panel_id"]).strip()
+        panel_b_id = str(second["panel_id"]).strip()
+
+        s1, e1, d1 = _parse_endpoint_interval_update(
+            {k: v for k, v in first.items() if k != "panel_id"},
+            "first",
+            require_nonzero_span=True,
+        )
+        s2, e2, d2 = _parse_endpoint_interval_update(
+            {k: v for k, v in second.items() if k != "panel_id"},
+            "second",
+            require_nonzero_span=True,
+        )
+
+        fold_angle_int = _validate_int_param(fold_angle, "fold_angle", min_val=0, max_val=360)
+        fold_strength_int = _validate_int_param(fold_strength, "fold_strength", min_val=1, max_val=10)
+        if not isinstance(is_turned, bool):
+            raise ValueError("is_turned must be a boolean")
+
+        clean_name: Optional[str] = None
+        if name is not None:
+            if not isinstance(name, str):
+                raise ValueError("name must be a string or null")
+            stripped = name.strip()
+            if len(stripped) > 200:
+                raise ValueError("name must be at most 200 characters")
+            clean_name = stripped or None
+
+        if panel_a_id == panel_b_id:
+            a0, a1 = min(s1, e1), max(s1, e1)
+            b0, b1 = min(s2, e2), max(s2, e2)
+            if min(a1, b1) - max(a0, b0) > 1e-6:
+                raise ValueError(
+                    f"Cannot create self-overlapping seam interval on panel {panel_a_id!r}"
+                )
+
+        with self._lock:
+            session = self._sessions.get(sid)
+            if session is None:
+                raise SessionNotFoundError(f"Unknown session_id: {sid!r}")
+
+            panels_by_id = {p.panel_id: p for p in session.assembly.panels}
+            if panel_a_id not in panels_by_id:
+                raise PanelNotFoundError(f"Unknown panel_id {panel_a_id!r} in session {sid!r}")
+            if panel_b_id not in panels_by_id:
+                raise PanelNotFoundError(f"Unknown panel_id {panel_b_id!r} in session {sid!r}")
+
+            prev_intervals = copy.deepcopy(session.context.seam_intervals)
+            prev_seams = copy.deepcopy(session.assembly.seams)
+
+            try:
+                existing_ids = {s.seam_id for s in session.assembly.seams} | {
+                    sp.seam_id for sp in session.context.seam_intervals
+                }
+                seam_id = f"manual_seam_{uuid.uuid4().hex[:6]}"
+                while seam_id in existing_ids:
+                    seam_id = f"manual_seam_{uuid.uuid4().hex[:6]}"
+
+                panel_a = panels_by_id[panel_a_id]
+                panel_b = panels_by_id[panel_b_id]
+                seg_a = _resolve_segment_for_interval(panel_a, session.context, s1, e1, fallback_segment=0)
+                seg_b = _resolve_segment_for_interval(panel_b, session.context, s2, e2, fallback_segment=0)
+
+                clo_a = session.context.panel_clo_ids.get(panel_a_id) or panel_a_id
+                clo_b = session.context.panel_clo_ids.get(panel_b_id) or panel_b_id
+
+                new_seam_pair = SeamPair(
+                    seam_id=seam_id,
+                    panel_a=panel_a_id,
+                    segment_a=seg_a,
+                    panel_b=panel_b_id,
+                    segment_b=seg_b,
+                    direction_a=d1,
+                    direction_b=d2,
+                    seam_type="outline_outline",
+                    confidence=1.0,
+                    evidence=["human_added"],
+                )
+                new_interval_pair = SeamIntervalPair(
+                    seam_id=seam_id,
+                    first=NormalizedInterval(
+                        panel_id=panel_a_id,
+                        start_param=s1,
+                        end_param=e1,
+                        direction=d1,
+                        shape_id=clo_a,
+                        is_internal=False,
+                        inner_shape_index=None,
+                    ),
+                    second=NormalizedInterval(
+                        panel_id=panel_b_id,
+                        start_param=s2,
+                        end_param=e2,
+                        direction=d2,
+                        shape_id=clo_b,
+                        is_internal=False,
+                        inner_shape_index=None,
+                    ),
+                    fold=FoldSpec(
+                        angle=fold_angle_int,
+                        strength=fold_strength_int,
+                        is_turned=is_turned,
+                    ),
+                    name=clean_name or seam_id,
+                    group_key=None,
+                    confidence=1.0,
+                    evidence=["human_added"],
+                )
+
+                session.assembly.seams.append(new_seam_pair)
+                session.context.seam_intervals.append(new_interval_pair)
+                session.assembly.validate()
+                session.context.validate()
+                self._refresh_report_and_view(session)
+                session.feedback_count = self.get_feedback_count()
+                session.history.append(
+                    {
+                        "timestamp": session.updated_at,
+                        "action": "add_seam",
+                        "seam_id": seam_id,
+                        "changes": {
+                            "first": {"panel_id": panel_a_id, "start_param": s1, "end_param": e1, "direction": d1},
+                            "second": {"panel_id": panel_b_id, "start_param": s2, "end_param": e2, "direction": d2},
+                            "fold_angle": fold_angle_int,
+                            "fold_strength": fold_strength_int,
+                            "is_turned": is_turned,
+                        },
+                    }
+                )
+                self._persist_session(session)
+            except Exception:
+                session.context.seam_intervals = prev_intervals
+                session.assembly.seams = prev_seams
+                raise
+
+            return session, seam_id
+
+    def preview_3d(
+        self,
+        session_id: str,
+        *,
+        num_steps: int = 24,
+        gravity_enabled: bool = True,
+    ) -> Dict[str, Any]:
+        """Run the Phase 6 vectorized 3D XPBD pre-drape simulation for a session."""
+        sid = self._validate_session_id(session_id)
+        steps_int = _validate_int_param(num_steps, "num_steps", min_val=0, max_val=200)
+        if not isinstance(gravity_enabled, bool):
+            raise ValueError("gravity_enabled must be a boolean")
+
+        with self._lock:
+            session = self._sessions.get(sid)
+            if session is None:
+                raise SessionNotFoundError(f"Unknown session_id: {sid!r}")
+            assembly_snap = copy.deepcopy(session.assembly)
+            context_snap = copy.deepcopy(session.context)
+            revision = int(session.revision)
+            seams_view = list(session.view.get("seams") or [])
+
+        try:
+            from core_engine.physics import DrapeSimConfig, simulate_garment_drape
+        except ImportError as exc:
+            raise RuntimeError(
+                "3D XPBD pre-drape simulator (core_engine.physics.xpbd_drape) is unavailable"
+            ) from exc
+
+        cfg = DrapeSimConfig(
+            num_steps=steps_int,
+            gravity_mm_s2=980.0 if gravity_enabled else 0.0,
+        )
+        sim_res = simulate_garment_drape(
+            assembly_snap,
+            context_snap,
+            proxy=self._avatar_proxy,
+            config=cfg,
+        )
+        preview = sim_res.to_preview_dict()
+
+        seam_ui_map: Dict[str, Tuple[str, str]] = {
+            str(item.get("seam_id")): (
+                str(item.get("tag") or ""),
+                str(item.get("color") or ""),
+            )
+            for item in seams_view
+            if item.get("seam_id")
+        }
+        enriched_seams: List[Dict[str, Any]] = []
+        for idx, sd in enumerate(preview.get("seams_3d") or []):
+            sd_copy = dict(sd)
+            sm_id = str(sd_copy.get("seam_id") or "")
+            tag, color = seam_ui_map.get(sm_id, ("", ""))
+            if not tag:
+                tag = f"S{idx + 1}"
+            if not color:
+                color = _SEAM_PALETTE_HEX[idx % len(_SEAM_PALETTE_HEX)]
+            sd_copy["tag"] = tag
+            sd_copy["color"] = color
+            enriched_seams.append(sd_copy)
+
+        preview["seams_3d"] = enriched_seams
+        preview["session_id"] = sid
+        preview["revision"] = revision
+        return preview
+
+    def resolve_bridge_dir(self, bridge_dir: Optional[Union[str, Path]] = None) -> Path:
+        """Resolve and validate the CLO live-sync bridge directory outside CLO installation."""
+        if bridge_dir is not None:
+            return _assert_outside_clo_install(bridge_dir, "bridge_dir")
+        env_dir = os.environ.get("CLO_AUTOSEW_BRIDGE_DIR")
+        if env_dir and env_dir.strip():
+            return _assert_outside_clo_install(env_dir.strip(), "CLO_AUTOSEW_BRIDGE_DIR")
+        return _assert_outside_clo_install(self._repo_root / "clo_live_sync", "bridge_dir")
+
+    def get_clo_bridge_status(
+        self,
+        bridge_dir: Optional[Union[str, Path]] = None,
+    ) -> Dict[str, Any]:
+        """Inspect live-sync heartbeat, pending inbox jobs, and processed acknowledgements."""
+        bdir = self.resolve_bridge_dir(bridge_dir)
+        heartbeat: Optional[Dict[str, Any]] = None
+        watcher_active = False
+
+        hb_path = bdir / "heartbeat.json"
+        if hb_path.is_file():
+            try:
+                parsed_hb = json.loads(hb_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_hb, dict):
+                    heartbeat = parsed_hb
+                    hb_dt = _parse_iso_utc(parsed_hb.get("updated_at_utc"))
+                    if hb_dt is not None:
+                        age_sec = (datetime.now(timezone.utc) - hb_dt).total_seconds()
+                        watcher_active = age_sec <= BRIDGE_HEARTBEAT_TTL_SEC
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                heartbeat = None
+
+        inbox_dir = bdir / "inbox"
+        pending_jobs = len(list(inbox_dir.glob("*.job.json"))) if inbox_dir.is_dir() else 0
+
+        proc_dir = bdir / "processed"
+        ack_files = sorted(proc_dir.glob("*.ack.json")) if proc_dir.is_dir() else []
+        processed_jobs = len(ack_files)
+
+        latest_ack: Optional[Dict[str, Any]] = None
+        best_key: Optional[Tuple[str, str]] = None
+        for af in ack_files:
+            try:
+                ack_obj = json.loads(af.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(ack_obj, dict):
+                continue
+            key = (str(ack_obj.get("processed_at_utc") or ""), af.name)
+            if best_key is None or key > best_key:
+                best_key = key
+                latest_ack = ack_obj
+
+        return {
+            "bridge_dir": str(bdir),
+            "watcher_active": bool(watcher_active),
+            "heartbeat": heartbeat,
+            "pending_jobs": int(pending_jobs),
+            "processed_jobs": int(processed_jobs),
+            "latest_ack": latest_ack,
+        }
+
+    def push_session_to_clo(
+        self,
+        session_id: str,
+        *,
+        bridge_dir: Optional[Union[str, Path]] = None,
+        simulate_steps: int = 50,
+        allow_append: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically enqueue the session's lossless CLO PatternJSON into the live-sync inbox."""
+        sid = self._validate_session_id(session_id)
+        steps_int = _validate_int_param(simulate_steps, "simulate_steps", min_val=0, max_val=10000)
+        if not isinstance(allow_append, bool):
+            raise ValueError("allow_append must be a boolean")
+
+        bdir = self.resolve_bridge_dir(bridge_dir)
+        with self._lock:
+            session = self._sessions.get(sid)
+            if session is None:
+                raise SessionNotFoundError(f"Unknown session_id: {sid!r}")
+            source_name = session.source_name
+            clo_json, _ = self._adapter.emit(session.assembly, session.context)
+            session.clo_json = clo_json
+
+        now_utc = datetime.now(timezone.utc)
+        job_id = f"sync_{now_utc.strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        inbox_dir = bdir / "inbox"
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+
+        pattern_filename = f"{job_id}.pattern.json"
+        pattern_path = inbox_dir / pattern_filename
+        job_path = inbox_dir / f"{job_id}.job.json"
+
+        _atomic_write_json(pattern_path, clo_json)
+        job_payload = {
+            "schema_version": "1.0.0",
+            "job_id": job_id,
+            "created_at_utc": now_utc.isoformat(),
+            "session_id": sid,
+            "source_name": source_name,
+            "pattern_json_filename": pattern_filename,
+            "simulate_steps": steps_int,
+            "allow_append": allow_append,
+        }
+        _atomic_write_json(job_path, job_payload)
+
+        return {
+            "status": "queued",
+            "job_id": job_id,
+            "session_id": sid,
+            "bridge_dir": str(bdir),
+            "pattern_json_path": str(pattern_path),
+            "job_json_path": str(job_path),
+        }
 
     def export_clo_json(
         self,
@@ -1446,3 +2047,129 @@ class SessionStore:
             elif store.jsonl_path.is_file():
                 session.feedback_count = len(store.load_records())
             return record
+
+
+class BatchJobManager:
+    """Thread-safe manager for synchronous and background batch pipeline runs."""
+
+    def __init__(self, store: SessionStore) -> None:
+        self._store = store
+        self._lock = threading.Lock()
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._order: List[str] = []
+
+    def start_job(
+        self,
+        *,
+        input_dir: str,
+        output_dir: str,
+        category: str = "auto",
+        mode: Optional[str] = None,
+        vlm_provider: Optional[str] = None,
+        seam_scorer: Optional[str] = None,
+        neural: Optional[bool] = None,
+        auto_repair: bool = True,
+        recursive: bool = False,
+        render_diagnostic: bool = False,
+        background: bool = False,
+    ) -> Dict[str, Any]:
+        if not isinstance(input_dir, str) or not input_dir.strip() or "\x00" in input_dir:
+            raise ValueError("input_dir must be a non-empty valid directory path")
+        in_path = Path(input_dir.strip()).expanduser().resolve()
+        if not in_path.exists() or not in_path.is_dir():
+            raise ValueError(f"input_dir does not exist or is not a directory: {input_dir!r}")
+
+        if not isinstance(output_dir, str) or not output_dir.strip() or "\x00" in output_dir:
+            raise ValueError("output_dir must be a non-empty valid directory path")
+        out_path = _assert_outside_clo_install(output_dir.strip(), "output_dir")
+
+        if not isinstance(auto_repair, bool):
+            raise ValueError("auto_repair must be a boolean")
+        if not isinstance(recursive, bool):
+            raise ValueError("recursive must be a boolean")
+        if not isinstance(render_diagnostic, bool):
+            raise ValueError("render_diagnostic must be a boolean")
+        if not isinstance(background, bool):
+            raise ValueError("background must be a boolean")
+
+        opts = self._store._validate_pipeline_options(
+            category=category,
+            vlm_provider=vlm_provider,
+            seam_scorer=seam_scorer,
+            neural=neural,
+            auto_repair=auto_repair,
+            mode=mode,
+        )
+
+        job_id = f"batch_{uuid.uuid4().hex[:10]}"
+        now = _utc_now_iso()
+        job: Dict[str, Any] = {
+            "job_id": job_id,
+            "status": "queued" if background else "running",
+            "input_dir": str(in_path),
+            "output_dir": str(out_path),
+            "category": opts["category"],
+            "mode": opts["mode"],
+            "vlm_provider": opts["vlm_provider"],
+            "seam_scorer": opts["seam_scorer"],
+            "neural": bool(opts["neural"]),
+            "auto_repair": bool(opts["auto_repair"]),
+            "recursive": bool(recursive),
+            "render_diagnostic": bool(render_diagnostic),
+            "background": bool(background),
+            "created_at": now,
+            "updated_at": now,
+            "summary": None,
+            "error": None,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            self._order.append(job_id)
+            snapshot = dict(job)
+
+        def _run() -> None:
+            with self._lock:
+                self._jobs[job_id]["status"] = "running"
+                self._jobs[job_id]["updated_at"] = _utc_now_iso()
+            try:
+                from core_engine.batch import run_batch_pipeline
+
+                cfg = self._store.get_config()
+                with ollama_env_context(cfg, enabled=(opts["vlm_provider"] == "ollama")):
+                    summary = run_batch_pipeline(
+                        in_path,
+                        out_path,
+                        garment_category=opts["category"],
+                        vlm_provider=opts["vlm_provider"],
+                        seam_scorer=opts["seam_scorer"],
+                        recursive=recursive,
+                        render_diagnostic=render_diagnostic,
+                        auto_repair=opts["auto_repair"],
+                        arrangement_list_path=self._store.arrangement_list_path,
+                    )
+                with self._lock:
+                    self._jobs[job_id]["status"] = "succeeded"
+                    self._jobs[job_id]["summary"] = summary
+                    self._jobs[job_id]["updated_at"] = _utc_now_iso()
+            except Exception as exc:
+                with self._lock:
+                    self._jobs[job_id]["status"] = "failed"
+                    self._jobs[job_id]["error"] = f"{type(exc).__name__}: {exc}"
+                    self._jobs[job_id]["updated_at"] = _utc_now_iso()
+
+        if background:
+            t = threading.Thread(target=_run, name=f"autosew-batch-{job_id}", daemon=True)
+            t.start()
+            return snapshot
+
+        _run()
+        return self.get_job(job_id) or snapshot
+
+    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return copy.deepcopy(job) if job is not None else None
+
+    def list_jobs(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [copy.deepcopy(self._jobs[jid]) for jid in reversed(self._order) if jid in self._jobs]

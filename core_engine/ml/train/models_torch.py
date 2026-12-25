@@ -610,10 +610,97 @@ class _ResidualMLPBlock(nn.Module):
         return self.act(x + self.net(x))
 
 
+class _PanelSetAttentionLayer(nn.Module):
+    """
+    Permutation-equivariant Multi-Head Self-Attention + FFN Transformer layer
+    over the panels of a single garment (or a padded batch of garments).
+    Implemented with manual Q/K/V linear projections + matmul + softmax for
+    clean ONNX opset-17 export across any panel count `N >= 1`.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int = 4,
+        dropout: float = 0.15,
+    ) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.dim // self.num_heads
+        if self.head_dim * self.num_heads != self.dim:
+            raise ValueError(
+                f"dim ({self.dim}) must be divisible by num_heads ({self.num_heads})"
+            )
+        self.scale = 1.0 / math.sqrt(float(self.head_dim))
+
+        self.norm1 = nn.LayerNorm(self.dim)
+        self.q_proj = nn.Linear(self.dim, self.dim)
+        self.k_proj = nn.Linear(self.dim, self.dim)
+        self.v_proj = nn.Linear(self.dim, self.dim)
+        self.out_proj = nn.Linear(self.dim, self.dim)
+
+        self.norm2 = nn.LayerNorm(self.dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(self.dim, self.dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(self.dim * 2, self.dim),
+        )
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        """Unmasked single-garment forward for `(B=1, N, D)` -> `(1, N, D)`."""
+        bsz = h.shape[0]
+        n_panels = h.shape[1]
+        h_n = self.norm1(h)
+        q = self.q_proj(h_n).view(bsz, n_panels, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h_n).view(bsz, n_panels, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h_n).view(bsz, n_panels, self.num_heads, self.head_dim).transpose(1, 2)
+
+        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, H, N, N)
+        weights = self.drop(F.softmax(attn, dim=-1))
+        ctx = (
+            torch.matmul(weights, v)
+            .transpose(1, 2)
+            .contiguous()
+            .view(bsz, n_panels, self.dim)
+        )
+        h = h + self.drop(self.out_proj(ctx))
+        h = h + self.drop(self.ffn(self.norm2(h)))
+        return h
+
+    def forward_batched(self, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Batched masked forward for `(B, max_N, D)` with bool `mask: (B, max_N)`."""
+        bsz, n_panels, _ = h.shape
+        m_f = mask.unsqueeze(-1).to(h.dtype)
+        h_n = self.norm1(h)
+        q = self.q_proj(h_n).view(bsz, n_panels, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h_n).view(bsz, n_panels, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h_n).view(bsz, n_panels, self.num_heads, self.head_dim).transpose(1, 2)
+
+        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, H, N, N)
+        attn = attn.masked_fill(~mask[:, None, None, :], -1e9)
+        weights = self.drop(F.softmax(attn, dim=-1))
+        ctx = (
+            torch.matmul(weights, v)
+            .transpose(1, 2)
+            .contiguous()
+            .view(bsz, n_panels, self.dim)
+        )
+        h = (h + self.drop(self.out_proj(ctx))) * m_f
+        h = (h + self.drop(self.ffn(self.norm2(h)))) * m_f
+        return h
+
+
 class PanelRoleNet(nn.Module):
     """
-    Compact residual MLP classifier over 48-D fixed panel geometric descriptors.
-    Outputs logits in `forward_logits` and calibrated softmax probabilities in `forward`.
+    Permutation-equivariant Set-Transformer / Cross-Panel Context Network over
+    48-D geometric panel descriptors (`(N, 48) -> (N, 15)`).
+
+    Treats all panels of a garment as an unordered set (no positional encoding),
+    runs a per-panel residual MLP stem followed by Multi-Head Self-Attention
+    cross-panel interaction layers and global garment-context pooling fusion.
     """
 
     def __init__(
@@ -622,11 +709,18 @@ class PanelRoleNet(nn.Module):
         num_classes: int = 15,
         hidden_dim: int = 192,
         num_blocks: int = 3,
+        num_heads: int = 4,
+        num_attn_layers: int = 3,
         dropout: float = 0.15,
     ) -> None:
         super().__init__()
         self.in_dim = int(in_dim)
         self.num_classes = int(num_classes)
+        self.hidden_dim = int(hidden_dim)
+        self.num_blocks = int(num_blocks)
+        self.num_heads = int(num_heads)
+        self.num_attn_layers = int(num_attn_layers)
+        self.dropout = float(dropout)
 
         self.register_buffer("feat_mean", torch.zeros(in_dim, dtype=torch.float32))
         self.register_buffer("feat_std", torch.ones(in_dim, dtype=torch.float32))
@@ -639,11 +733,21 @@ class PanelRoleNet(nn.Module):
         self.blocks = nn.ModuleList(
             [_ResidualMLPBlock(hidden_dim, dropout=dropout) for _ in range(num_blocks)]
         )
+        self.attn_layers = nn.ModuleList(
+            [
+                _PanelSetAttentionLayer(
+                    hidden_dim, num_heads=num_heads, dropout=dropout
+                )
+                for _ in range(num_attn_layers)
+            ]
+        )
+        self.post_attn_norm = nn.LayerNorm(hidden_dim)
         self.head = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.LayerNorm(hidden_dim // 2),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.GELU(),
-            nn.Linear(hidden_dim // 2, num_classes),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, num_classes),
         )
 
     @torch.no_grad()
@@ -655,10 +759,35 @@ class PanelRoleNet(nn.Module):
 
     def forward_logits(self, panel_features: torch.Tensor) -> torch.Tensor:
         x = (panel_features - self.feat_mean) / self.feat_std
-        h = self.stem(x)
+        h = self.stem(x.unsqueeze(0))  # (1, N, D)
         for blk in self.blocks:
             h = blk(h)
-        return self.head(h)
+        for layer in self.attn_layers:
+            h = layer(h)
+        h = self.post_attn_norm(h)
+        garment_ctx = h.mean(dim=1, keepdim=True).expand_as(h)
+        logits = self.head(torch.cat([h, garment_ctx], dim=-1))  # (1, N, num_classes)
+        return logits.squeeze(0)
+
+    def forward_logits_batched(
+        self, panel_features: torch.Tensor, mask: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Batched garment-set forward for `(B, max_N, 48)` with bool `mask: (B, max_N)`.
+        Returns `(B, max_N, num_classes)`.
+        """
+        m_f = mask.unsqueeze(-1).to(panel_features.dtype)
+        x = ((panel_features - self.feat_mean) / self.feat_std) * m_f
+        h = self.stem(x) * m_f
+        for blk in self.blocks:
+            h = blk(h) * m_f
+        for layer in self.attn_layers:
+            h = layer.forward_batched(h, mask)
+        h = self.post_attn_norm(h) * m_f
+        denom = torch.clamp(m_f.sum(dim=1, keepdim=True), min=1.0)
+        garment_ctx = ((h * m_f).sum(dim=1, keepdim=True) / denom).expand_as(h)
+        logits = self.head(torch.cat([h, garment_ctx], dim=-1))
+        return logits * m_f
 
     def forward(self, panel_features: torch.Tensor) -> torch.Tensor:
         return F.softmax(self.forward_logits(panel_features), dim=-1)

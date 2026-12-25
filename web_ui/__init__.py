@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 from .session_store import (
+    BatchJobManager,
     PanelNotFoundError,
     SeamNotFoundError,
     SessionNotFoundError,
@@ -23,6 +24,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "BatchJobManager",
     "PanelNotFoundError",
     "SeamNotFoundError",
     "SessionNotFoundError",

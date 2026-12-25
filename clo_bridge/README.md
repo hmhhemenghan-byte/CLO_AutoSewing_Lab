@@ -73,6 +73,23 @@
 
 可选环境变量：`CLO_AUTOSEW_CATEGORY`（默认 `auto`）、`CLO_AUTOSEW_SIMULATE_STEPS`（默认 `50`）、`CLO_AUTOSEW_VLM_PROVIDER`（`rules`/`mock`/`openai`/`gemini`，默认 `rules`）、`CLO_AUTOSEW_OUTPUT_DIR`、`CLO_AUTOSEW_INPUT_PATH`。
 
+## 脚本 5：`run_live_sync_in_clo.py` & `live_sync_bridge.py`（Phase 6 Web UI ↔ CLO 实时同步桥接）
+
+**日常协作流程（Web UI v2 → CLO 3D `v2025.0.128`）**：
+1. 在本地 Web UI v2（`autosew ui`）中交互审查、编辑缝合区间或运行 3D 预检修复后，点击顶部 **`Push to CLO 3D`** 按钮，队列文件会原子写入 `<repo>/clo_live_sync/inbox/`。
+2. 在 CLO Standalone 中打开目标场景（确保人台已加载），将 `H:\CLO_AutoSewing_Lab\clo_bridge\run_live_sync_in_clo.py` 拖入 CLO 窗口（或通过 `Edit > Python Script` 运行）。
+3. 脚本会自动：
+   - 更新 `<bridge_dir>/heartbeat.json`（供 Web UI 实时展示连接与队列状态）；
+   - 按 `created_at_utc` 顺序消费 `inbox/*.job.json`（强制校验 `pattern_json_filename` 仅允许纯文件名并自动隔离损坏任务，防止队列阻塞）；
+   - 导入前自动备份当前 CLO 场景至 `backups/<job_id>_backup.json`，导入失败时自动回滚；
+   - 导入成功后执行可选模拟，并将图案与状态回执归档至 `processed/<job_id>.ack.json`。
+
+可选环境变量：
+- `CLO_AUTOSEW_BRIDGE_DIR`：自定义同步目录（默认 `<repo>/clo_live_sync`，禁止指向只读 CLO 安装目录）；
+- `CLO_AUTOSEW_BRIDGE_ONCE`：设为 `1` 时执行单次收件箱轮询并立即返回（默认行为）；
+- `CLO_AUTOSEW_WATCH_SECONDS`：设置大于 `0` 的秒数（如 `10`），在指定窗口内持续轮询收件箱后返回 CLO 界面；
+- `CLO_AUTOSEW_POLL_INTERVAL`：轮询间隔秒数（默认 `0.5`）。
+
 ## 常见问题排查
 
 - **找不到 `Edit > Python Script` 菜单**：请检查菜单 `Script` / `Edit` / `File > Script`，或将 `.py` 文件直接拖入 CLO 2D/3D 视口；若 CLO 弹出授权/API Key 提示，说明当前 OnlineAuth 账号受限于脚本权限（Gate 0 拦截），请截图提示文字反馈。
